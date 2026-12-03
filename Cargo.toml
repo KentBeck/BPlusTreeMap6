@@ -1,0 +1,16 @@
+[package]
+name = "bplustreemap"
+version = "0.1.0"
+edition = "2024"
+description = "A B+ tree plug-compatible replacement for Rust's std::collections::BTreeMap"
+
+[features]
+default = ["std"]
+std = []
+# Uses tiny node capacities (CAP = 4, MIN = 2) to stress-test splits, merges,
+# borrows, and multi-level trees in tests and under Miri.
+small-nodes = []
+
+[[bench]]
+name = "comparison"
+harness = false
