@@ -5,9 +5,9 @@ use core::borrow::Borrow;
 
 use crate::map::BPlusTreeMap;
 use crate::node::{
-    BranchUnderflow, LeafAfterRemove, LeafMut, UnderflowLeaf, branch_min, leaf_min,
+    BranchUnderflow, ChildPath, LeafAfterRemove, LeafMut, UnderflowLeaf, branch_min, leaf_min,
 };
-use crate::search::search_leaf_in;
+use crate::search::search_leaf_with_path;
 
 impl<K, V> BPlusTreeMap<K, V> {
     /// Removes a key from the map, returning the value at the key if the key
@@ -27,9 +27,11 @@ impl<K, V> BPlusTreeMap<K, V> {
         K: Borrow<Q> + Ord + Clone,
         Q: Ord + ?Sized,
     {
-        let (leaf, res) = self.storage.leaf_mut_with(|s| search_leaf_in(s, key))?;
+        let (leaf, (res, path)) = self
+            .storage
+            .leaf_mut_with(|s| search_leaf_with_path(s, key))?;
         let idx = res.ok()?;
-        Some(remove_from_leaf(leaf, idx).0)
+        Some(remove_from_leaf_with_path(leaf, idx, Some(path)).0)
     }
 
     /// Removes and returns the first element in the map.
@@ -62,7 +64,16 @@ pub(crate) fn remove_from_leaf<'a, K: Clone, V>(
     leaf: LeafMut<'a, K, V>,
     idx: usize,
 ) -> ((K, V), Option<LeafSlot<'a, K, V>>) {
-    let (kv, after) = leaf.remove_at(idx);
+    remove_from_leaf_with_path(leaf, idx, None)
+}
+
+/// Same as `remove_from_leaf`, optionally using a descended `ChildPath` for O(1) parent lookups.
+pub(crate) fn remove_from_leaf_with_path<'a, K: Clone, V>(
+    leaf: LeafMut<'a, K, V>,
+    idx: usize,
+    path: Option<ChildPath>,
+) -> ((K, V), Option<LeafSlot<'a, K, V>>) {
+    let (kv, after) = leaf.remove_at(idx, path);
     let next_pos = match after {
         LeafAfterRemove::Done(next) => next,
         LeafAfterRemove::Underflow(underflow) => rebalance_leaf(underflow),

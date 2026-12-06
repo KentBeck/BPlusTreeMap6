@@ -233,3 +233,83 @@ fn split_off_and_append_differential() {
         sa.iter().collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn split_off_and_join_all_positions_and_heights() {
+    let n: i32 = if cfg!(miri) { 32 } else { 120 };
+    let base: BPlusTreeMap<i32, i32> = (0..n).map(|i| (i * 2, i * 10)).collect();
+    base.check_invariants();
+    let std_base: StdBTreeMap<i32, i32> = (0..n).map(|i| (i * 2, i * 10)).collect();
+
+    // Split at every boundary (exact keys and gaps), then join back in BOTH directions
+    // to exercise `left.height < right.height`, `==`, and `>` in `join_trees`.
+    let step = if cfg!(miri) { 3 } else { 1 };
+    for split_at in (-2..=(n * 2 + 2)).step_by(step) {
+        let mut left = base.clone();
+        let mut std_left = std_base.clone();
+
+        let mut right = left.split_off(&split_at);
+        let std_right = std_left.split_off(&split_at);
+
+        left.check_invariants();
+        right.check_invariants();
+        assert_eq!(
+            left.iter().collect::<Vec<_>>(),
+            std_left.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            right.iter().collect::<Vec<_>>(),
+            std_right.iter().collect::<Vec<_>>()
+        );
+
+        // Disjoint append: left < right
+        let mut l2 = left.clone();
+        let mut r2 = right.clone();
+        l2.append(&mut r2);
+        l2.check_invariants();
+        assert!(r2.is_empty());
+        assert_eq!(l2, base);
+
+        // Disjoint append: right > left (other_last < self_first path)
+        right.append(&mut left);
+        right.check_invariants();
+        assert!(left.is_empty());
+        assert_eq!(right, base);
+    }
+}
+
+#[test]
+fn from_iter_sorted_duplicates_and_mixed() {
+    let n: i32 = if cfg!(miri) { 35 } else { 300 };
+
+    // Purely sorted (tests every final-leaf occupancy remainder 1..leaf_cap)
+    for len in 0..=n {
+        if !cfg!(miri) || len % 3 == 0 || len < 10 {
+            let m: BPlusTreeMap<i32, i32> = (0..len).map(|i| (i, i * 2)).collect();
+            m.check_invariants();
+            assert_eq!(m.len(), len as usize);
+            assert_eq!(
+                m.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(),
+                (0..len).map(|i| (i, i * 2)).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    // Sorted with duplicate keys (later value must win)
+    let m: BPlusTreeMap<i32, i32> = (0..n).flat_map(|i| [(i, i), (i, i * 100)]).collect();
+    m.check_invariants();
+    assert_eq!(m.len(), n as usize);
+    for i in 0..n {
+        assert_eq!(m.get(&i), Some(&(i * 100)));
+    }
+
+    // Sorted prefix followed by out-of-order suffix
+    let mixed: Vec<(i32, i32)> = (0..n)
+        .map(|i| (i * 2, i))
+        .chain((0..n).rev().map(|i| (i * 2 + 1, i * 10)))
+        .collect();
+    let m: BPlusTreeMap<i32, i32> = mixed.iter().copied().collect();
+    let s: StdBTreeMap<i32, i32> = mixed.into_iter().collect();
+    m.check_invariants();
+    assert_eq!(m.iter().collect::<Vec<_>>(), s.iter().collect::<Vec<_>>());
+}

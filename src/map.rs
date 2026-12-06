@@ -6,7 +6,7 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::ops::Index;
 
-use crate::node::TreeStorage;
+use crate::node::{BulkBuilder, TreeStorage};
 use crate::search::search_leaf_in;
 
 /// An ordered map implemented as a B+ tree, designed as a plug-compatible replacement
@@ -197,9 +197,27 @@ impl<K: Ord + Clone, V, const N: usize> From<[(K, V); N]> for BPlusTreeMap<K, V>
 
 impl<K: Ord + Clone, V> FromIterator<(K, V)> for BPlusTreeMap<K, V> {
     fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
-        let mut map = Self::new();
-        map.extend(iter);
-        map
+        let mut iter = iter.into_iter();
+        let mut builder = BulkBuilder::new();
+
+        while let Some((k, v)) = iter.next() {
+            if let Err((k, v)) = builder.try_push_sorted(k, v) {
+                // Input is not purely ascending; finish the sorted prefix in O(log N) and
+                // insert the out-of-order key plus any remaining items normally.
+                let mut map = Self {
+                    storage: builder.finish(),
+                };
+                map.insert(k, v);
+                for (rk, rv) in iter {
+                    map.insert(rk, rv);
+                }
+                return map;
+            }
+        }
+
+        Self {
+            storage: builder.finish(),
+        }
     }
 }
 

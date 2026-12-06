@@ -13,6 +13,50 @@ use super::raw::{
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct NodeId(usize);
 
+/// Maximum B+ tree height tracked inline on the stack (even at min fan-out 3, 3^48 > 2^76).
+const MAX_PATH_DEPTH: usize = 48;
+
+/// Stack-allocated record of child indices taken while descending from the root to a leaf.
+///
+/// Allows `insert` splits and `remove` rebalancing to locate each node in its parent
+/// `BranchNode` in O(1) without scanning `parent.children`.
+#[derive(Clone, Copy)]
+pub(crate) struct ChildPath {
+    indices: [u16; MAX_PATH_DEPTH],
+    depth: u8,
+}
+
+impl ChildPath {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            indices: [0; MAX_PATH_DEPTH],
+            depth: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, child_idx: usize) {
+        let d = self.depth as usize;
+        if d < MAX_PATH_DEPTH {
+            self.indices[d] = child_idx as u16;
+            self.depth = (d + 1) as u8;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<usize> {
+        let d = self.depth as usize;
+        if d == 0 {
+            None
+        } else {
+            let next = d - 1;
+            self.depth = next as u8;
+            Some(self.indices[next] as usize)
+        }
+    }
+}
+
 /// Shared read-only handle to a `LeafNode`, lifetime-bound to `&'a TreeStorage<K, V>`.
 pub(crate) struct LeafRef<'a, K, V> {
     ptr: LeafPtr<K, V>,
@@ -281,15 +325,32 @@ impl<'a, K, V> LeafMut<'a, K, V> {
 
     /// Splits a full `LeafNode` while inserting `(key, value)` at `idx`, returning a `SplitUp`
     /// state machine to propagate the promoted separator upward.
-    pub(crate) fn split_and_insert(self, idx: usize, key: K, value: V) -> SplitUp<'a, K, V>
+    ///
+    /// When `path` is provided from tree descent, parent slot indices are popped in O(1).
+    pub(crate) fn split_and_insert(
+        self,
+        idx: usize,
+        key: K,
+        value: V,
+        mut path: Option<ChildPath>,
+    ) -> SplitUp<'a, K, V>
     where
         K: Clone,
     {
         // SAFETY: Exclusive access to `self.ptr` and its parent.
         let parent = unsafe { LeafNode::parent(self.ptr) };
         let parent_idx = match parent {
-            // SAFETY: `p` is the valid parent `BranchNode` of `self.ptr`.
-            Some(p) => unsafe { BranchNode::index_of_child(p, self.ptr.to_erased()) },
+            Some(p) => match path.as_mut().and_then(ChildPath::pop) {
+                Some(i) => {
+                    // SAFETY: `p` is the valid parent `BranchNode` of `self.ptr`.
+                    debug_assert_eq!(i, unsafe {
+                        BranchNode::index_of_child(p, self.ptr.to_erased())
+                    });
+                    i
+                }
+                // SAFETY: `p` is the valid parent `BranchNode` of `self.ptr`.
+                None => unsafe { BranchNode::index_of_child(p, self.ptr.to_erased()) },
+            },
             None => 0,
         };
 
@@ -317,12 +378,19 @@ impl<'a, K, V> LeafMut<'a, K, V> {
             sep,
             right_node: NodePtr::Leaf(right_leaf),
             final_loc,
+            path,
         }
     }
 
     /// Removes the entry at `idx` and returns either the immediate successor slot (if no
     /// rebalancing is required) or an `UnderflowLeaf` handle to rebalance.
-    pub(crate) fn remove_at(self, idx: usize) -> ((K, V), LeafAfterRemove<'a, K, V>) {
+    ///
+    /// When `path` is provided from tree descent, parent slot indices are popped in O(1).
+    pub(crate) fn remove_at(
+        self,
+        idx: usize,
+        mut path: Option<ChildPath>,
+    ) -> ((K, V), LeafAfterRemove<'a, K, V>) {
         // SAFETY: Exclusive access via `self.storage`.
         let (kv, new_len, parent) = unsafe {
             let kv = LeafNode::remove_at(self.ptr, idx);
@@ -350,15 +418,26 @@ impl<'a, K, V> LeafMut<'a, K, V> {
             }
             Some(parent_ptr) => {
                 if new_len < leaf_min::<K, V>() {
-                    // SAFETY: `parent_ptr` is the valid parent `BranchNode` of `self.ptr`.
-                    let child_idx =
-                        unsafe { BranchNode::index_of_child(parent_ptr, self.ptr.to_erased()) };
+                    let child_idx = match path.as_mut().and_then(ChildPath::pop) {
+                        Some(i) => {
+                            // SAFETY: `parent_ptr` is the valid parent `BranchNode` of `self.ptr`.
+                            debug_assert_eq!(i, unsafe {
+                                BranchNode::index_of_child(parent_ptr, self.ptr.to_erased())
+                            });
+                            i
+                        }
+                        // SAFETY: `parent_ptr` is the valid parent `BranchNode` of `self.ptr`.
+                        None => unsafe {
+                            BranchNode::index_of_child(parent_ptr, self.ptr.to_erased())
+                        },
+                    };
                     LeafAfterRemove::Underflow(UnderflowLeaf {
                         storage: self.storage,
                         leaf_ptr: self.ptr,
                         parent_ptr,
                         child_idx,
                         removed_idx: idx,
+                        path,
                     })
                 } else if idx < new_len {
                     LeafAfterRemove::Done(Some((self, idx)))
@@ -392,12 +471,13 @@ pub(crate) struct SplitUp<'a, K, V> {
     sep: K,
     right_node: NodePtr<K, V>,
     final_loc: (LeafPtr<K, V>, usize),
+    path: Option<ChildPath>,
 }
 
 impl<'a, K, V> SplitUp<'a, K, V> {
     /// Performs one upward split-propagation step: inserts into a non-full parent `BranchNode`,
     /// splits a full parent `BranchNode`, or grows a new root `BranchNode`.
-    pub(crate) fn step(self) -> SplitStep<'a, K, V> {
+    pub(crate) fn step(mut self) -> SplitStep<'a, K, V> {
         let Some(branch_ptr) = self.parent else {
             self.storage.height += 1;
             // SAFETY: `left_node` and `right_node` are valid roots of the two halves.
@@ -433,8 +513,17 @@ impl<'a, K, V> SplitUp<'a, K, V> {
         // SAFETY: Exclusive access to `branch_ptr` and its grandparent.
         let grandparent = unsafe { BranchNode::parent(branch_ptr) };
         let gp_idx = match grandparent {
-            // SAFETY: `gp` is the valid parent `BranchNode` of `branch_ptr`.
-            Some(gp) => unsafe { BranchNode::index_of_child(gp, branch_ptr.to_erased()) },
+            Some(gp) => match self.path.as_mut().and_then(ChildPath::pop) {
+                Some(i) => {
+                    // SAFETY: `gp` is the valid parent `BranchNode` of `branch_ptr`.
+                    debug_assert_eq!(i, unsafe {
+                        BranchNode::index_of_child(gp, branch_ptr.to_erased())
+                    });
+                    i
+                }
+                // SAFETY: `gp` is the valid parent `BranchNode` of `branch_ptr`.
+                None => unsafe { BranchNode::index_of_child(gp, branch_ptr.to_erased()) },
+            },
             None => 0,
         };
 
@@ -451,6 +540,7 @@ impl<'a, K, V> SplitUp<'a, K, V> {
             sep: promoted,
             right_node: NodePtr::Branch(right_branch),
             final_loc: self.final_loc,
+            path: self.path,
         })
     }
 }
@@ -470,6 +560,7 @@ pub(crate) struct UnderflowLeaf<'a, K, V> {
     parent_ptr: BranchPtr<K, V>,
     child_idx: usize,
     removed_idx: usize,
+    path: Option<ChildPath>,
 }
 
 impl<'a, K, V> UnderflowLeaf<'a, K, V> {
@@ -574,11 +665,7 @@ impl<'a, K, V> UnderflowLeaf<'a, K, V> {
             }
         };
 
-        BranchUnderflow {
-            storage: self.storage,
-            branch_ptr: self.parent_ptr,
-            saved_next,
-        }
+        BranchUnderflow::new(self.storage, self.parent_ptr, saved_next, self.path)
     }
 
     /// Merges the right sibling into this leaf, deallocates the right sibling, and returns a
@@ -598,22 +685,58 @@ impl<'a, K, V> UnderflowLeaf<'a, K, V> {
             LeafNode::dealloc(right_leaf);
         }
 
-        BranchUnderflow {
-            storage: self.storage,
-            branch_ptr: self.parent_ptr,
-            saved_next: Some((self.leaf_ptr, self.removed_idx)),
-        }
+        BranchUnderflow::new(
+            self.storage,
+            self.parent_ptr,
+            Some((self.leaf_ptr, self.removed_idx)),
+            self.path,
+        )
     }
 }
 
 /// Exclusive handle to a `BranchNode` that may have underflowed after a child merge.
+///
+/// Caches `(parent_ptr, child_idx)` once upon construction (popped in O(1) from `ChildPath`
+/// when available) so sibling checks, rotations, and merges never re-scan `parent.children`.
 pub(crate) struct BranchUnderflow<'a, K, V> {
     storage: &'a mut TreeStorage<K, V>,
     branch_ptr: BranchPtr<K, V>,
+    parent: Option<(BranchPtr<K, V>, usize)>,
     saved_next: Option<(LeafPtr<K, V>, usize)>,
+    path: Option<ChildPath>,
 }
 
 impl<'a, K, V> BranchUnderflow<'a, K, V> {
+    fn new(
+        storage: &'a mut TreeStorage<K, V>,
+        branch_ptr: BranchPtr<K, V>,
+        saved_next: Option<(LeafPtr<K, V>, usize)>,
+        mut path: Option<ChildPath>,
+    ) -> Self {
+        // SAFETY: `branch_ptr` and its parent are valid in `storage`.
+        let parent = unsafe { BranchNode::parent(branch_ptr) }.map(|parent_ptr| {
+            let child_idx = match path.as_mut().and_then(ChildPath::pop) {
+                Some(i) => {
+                    // SAFETY: `parent_ptr` is the valid parent of `branch_ptr`.
+                    debug_assert_eq!(i, unsafe {
+                        BranchNode::index_of_child(parent_ptr, branch_ptr.to_erased())
+                    });
+                    i
+                }
+                // SAFETY: `parent_ptr` is the valid parent of `branch_ptr`.
+                None => unsafe { BranchNode::index_of_child(parent_ptr, branch_ptr.to_erased()) },
+            };
+            (parent_ptr, child_idx)
+        });
+        Self {
+            storage,
+            branch_ptr,
+            parent,
+            saved_next,
+            path,
+        }
+    }
+
     #[inline]
     pub(crate) fn len(&self) -> usize {
         // SAFETY: Exclusive access via `self.storage`.
@@ -622,8 +745,7 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
 
     #[inline]
     pub(crate) fn is_root(&self) -> bool {
-        // SAFETY: Exclusive access via `self.storage`.
-        unsafe { BranchNode::parent(self.branch_ptr).is_none() }
+        self.parent.is_none()
     }
 
     #[inline]
@@ -633,10 +755,9 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
 
     #[inline]
     pub(crate) fn right_sibling_len(&self) -> Option<usize> {
+        let (parent_ptr, child_idx) = self.parent?;
         // SAFETY: Exclusive access via `self.storage`.
         unsafe {
-            let parent_ptr = BranchNode::parent(self.branch_ptr)?;
-            let child_idx = BranchNode::index_of_child(parent_ptr, self.branch_ptr.to_erased());
             if child_idx < BranchNode::len(parent_ptr) {
                 match BranchNode::child_at(parent_ptr, child_idx + 1) {
                     NodePtr::Branch(r) => Some(BranchNode::len(r)),
@@ -650,10 +771,9 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
 
     #[inline]
     pub(crate) fn left_sibling_len(&self) -> Option<usize> {
+        let (parent_ptr, child_idx) = self.parent?;
         // SAFETY: Exclusive access via `self.storage`.
         unsafe {
-            let parent_ptr = BranchNode::parent(self.branch_ptr)?;
-            let child_idx = BranchNode::index_of_child(parent_ptr, self.branch_ptr.to_erased());
             if child_idx > 0 {
                 match BranchNode::child_at(parent_ptr, child_idx - 1) {
                     NodePtr::Branch(l) => Some(BranchNode::len(l)),
@@ -688,10 +808,9 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
 
     /// Rotates one key/child from the right sibling `BranchNode` through the parent.
     pub(crate) fn rotate_from_right(self) -> Option<(LeafMut<'a, K, V>, usize)> {
+        let (parent_ptr, child_idx) = self.parent.expect("non-root branch");
         // SAFETY: Exclusive access via `self.storage`.
         unsafe {
-            let parent_ptr = BranchNode::parent(self.branch_ptr).expect("non-root branch");
-            let child_idx = BranchNode::index_of_child(parent_ptr, self.branch_ptr.to_erased());
             BranchNode::rotate_from_right(parent_ptr, child_idx);
         }
         self.finish()
@@ -699,10 +818,9 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
 
     /// Rotates one key/child from the left sibling `BranchNode` through the parent.
     pub(crate) fn rotate_from_left(self) -> Option<(LeafMut<'a, K, V>, usize)> {
+        let (parent_ptr, child_idx) = self.parent.expect("non-root branch");
         // SAFETY: Exclusive access via `self.storage`.
         unsafe {
-            let parent_ptr = BranchNode::parent(self.branch_ptr).expect("non-root branch");
-            let child_idx = BranchNode::index_of_child(parent_ptr, self.branch_ptr.to_erased());
             BranchNode::rotate_from_left(parent_ptr, child_idx - 1);
         }
         self.finish()
@@ -711,10 +829,9 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
     /// Merges this `BranchNode` with its left sibling (or right sibling if leftmost) and
     /// advances the `BranchUnderflow` handle to the parent `BranchNode`.
     pub(crate) fn merge_with_sibling(self) -> Self {
+        let (parent_ptr, child_idx) = self.parent.expect("non-root branch");
         // SAFETY: Exclusive access via `self.storage`.
-        let parent_ptr = unsafe {
-            let parent_ptr = BranchNode::parent(self.branch_ptr).expect("non-root branch");
-            let child_idx = BranchNode::index_of_child(parent_ptr, self.branch_ptr.to_erased());
+        unsafe {
             if child_idx > 0 {
                 let left_branch = match BranchNode::child_at(parent_ptr, child_idx - 1) {
                     NodePtr::Branch(p) => p,
@@ -733,13 +850,8 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
                 BranchNode::merge_from_right(self.branch_ptr, right_branch, sep);
                 BranchNode::dealloc(right_branch);
             }
-            parent_ptr
-        };
-
-        BranchUnderflow {
-            storage: self.storage,
-            branch_ptr: parent_ptr,
-            saved_next: self.saved_next,
         }
+
+        BranchUnderflow::new(self.storage, parent_ptr, self.saved_next, self.path)
     }
 }

@@ -1,6 +1,5 @@
 //! Safe bulk and advanced operations: `retain`, `extract_if`, `split_off`, and `append`.
 
-use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::fmt;
@@ -8,7 +7,7 @@ use core::iter::FusedIterator;
 use core::ops::{Bound, RangeBounds};
 
 use crate::map::BPlusTreeMap;
-use crate::node::LeafMut;
+use crate::node::{BulkBuilder, LeafMut, join_trees, split_off_storage};
 use crate::range::{resolve_range_endpoints, validate_range_bounds};
 use crate::remove::remove_from_leaf;
 
@@ -127,55 +126,27 @@ impl<K, V> BPlusTreeMap<K, V> {
         for _ in self.extract_if(.., |k, v| !f(k, v)) {}
     }
 
-    /// Splits the collection into two at the given key. Returns everything after the given
-    /// key, including the key.
+    /// Splits the collection into two at the given key in $O(\log N)$ structural work.
+    /// Returns everything after the given key, including the key.
     #[must_use]
     pub fn split_off<Q>(&mut self, key: &Q) -> Self
     where
         K: Borrow<Q> + Ord + Clone,
         Q: Ord + ?Sized,
     {
-        if self.is_empty() {
-            return Self::new();
+        let right_storage = split_off_storage(&mut self.storage, key);
+        Self {
+            storage: right_storage,
         }
-
-        // Fast paths when `key` is outside `[first, last]`.
-        if self
-            .first_key_value()
-            .is_some_and(|(first_k, _)| first_k.borrow().cmp(key) != Ordering::Less)
-        {
-            return core::mem::take(self);
-        }
-        if self
-            .last_key_value()
-            .is_some_and(|(last_k, _)| last_k.borrow().cmp(key) == Ordering::Less)
-        {
-            return Self::new();
-        }
-
-        // Pop tail entries >= `key` in O(1) amortized per element via `last_leaf`, then build
-        // the right map cleanly in sorted order.
-        let mut moved = Vec::new();
-        while let Some((last_k, _)) = self.last_key_value() {
-            if last_k.borrow().cmp(key) == Ordering::Less {
-                break;
-            }
-            if let Some(kv) = self.pop_last() {
-                moved.push(kv);
-            }
-        }
-
-        let mut right = Self::new();
-        for (k, v) in moved.into_iter().rev() {
-            right.insert(k, v);
-        }
-        right
     }
 
     /// Moves all elements from `other` into `self`, leaving `other` empty.
     ///
     /// If a key from `other` is already present in `self`, the respective value from `self`
     /// will be overwritten with the respective value from `other`.
+    ///
+    /// Uses $O(\log N)$ structural `join_trees` when key ranges are disjoint, direct insertion
+    /// when `other` is tiny relative to `self`, and an $O(N + M)$ streaming sorted merge otherwise.
     pub fn append(&mut self, other: &mut Self)
     where
         K: Ord + Clone,
@@ -188,9 +159,79 @@ impl<K, V> BPlusTreeMap<K, V> {
             return;
         }
 
-        let other_owned = core::mem::take(other);
-        for (k, v) in other_owned {
-            self.insert(k, v);
+        // Fast path 1: completely disjoint key ranges -> O(log N) structural tree join!
+        let self_last_lt_other_first = self
+            .last_key_value()
+            .zip(other.first_key_value())
+            .is_some_and(|((sl, _), (of, _))| sl < of);
+        if self_last_lt_other_first {
+            let left = core::mem::take(self).storage;
+            let right = core::mem::take(other).storage;
+            self.storage = join_trees(left, right);
+            return;
         }
+
+        let other_last_lt_self_first = other
+            .last_key_value()
+            .zip(self.first_key_value())
+            .is_some_and(|((ol, _), (sf, _))| ol < sf);
+        if other_last_lt_self_first {
+            let left = core::mem::take(other).storage;
+            let right = core::mem::take(self).storage;
+            self.storage = join_trees(left, right);
+            return;
+        }
+
+        // Fast path 2: tiny `other` into large `self` -> direct insertion avoids rebuilding `self`.
+        if other.len() * 8 < self.len() {
+            let other_owned = core::mem::take(other);
+            for (k, v) in other_owned {
+                self.insert(k, v);
+            }
+            return;
+        }
+
+        // General overlapping merge: linear O(N + M) sorted stream directly into BulkBuilder.
+        let mut iter_a = core::mem::take(self).into_iter().peekable();
+        let mut iter_b = core::mem::take(other).into_iter().peekable();
+        let mut builder = BulkBuilder::new();
+
+        loop {
+            let ord = match (iter_a.peek(), iter_b.peek()) {
+                (Some((ka, _)), Some((kb, _))) => ka.cmp(kb),
+                (Some(_), None) => {
+                    for (k, v) in iter_a {
+                        let _ = builder.try_push_sorted(k, v);
+                    }
+                    break;
+                }
+                (None, Some(_)) => {
+                    for (k, v) in iter_b {
+                        let _ = builder.try_push_sorted(k, v);
+                    }
+                    break;
+                }
+                (None, None) => break,
+            };
+
+            match ord {
+                Ordering::Less => {
+                    let (k, v) = iter_a.next().unwrap();
+                    let _ = builder.try_push_sorted(k, v);
+                }
+                Ordering::Greater => {
+                    let (k, v) = iter_b.next().unwrap();
+                    let _ = builder.try_push_sorted(k, v);
+                }
+                Ordering::Equal => {
+                    // Match `std::collections::BTreeMap::append`: keep `self`'s key, `other`'s value.
+                    let (k_self, _v_self) = iter_a.next().unwrap();
+                    let (_k_other, v_other) = iter_b.next().unwrap();
+                    let _ = builder.try_push_sorted(k_self, v_other);
+                }
+            }
+        }
+
+        self.storage = builder.finish();
     }
 }

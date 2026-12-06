@@ -3,14 +3,17 @@
 //! Every other module in this crate is `#[forbid(unsafe_code)]` and interacts with tree
 //! nodes exclusively through the lifetime-checked handles and cursors exposed here.
 
+mod bulk;
 pub(crate) mod cursor;
 pub(crate) mod handles;
 mod raw;
 
+pub(crate) use bulk::{BulkBuilder, join_trees, split_off_storage};
+
 pub(crate) use cursor::{LeafCursor, LeafCursorMut, OwnedLeafCursor};
 pub(crate) use handles::{
-    BranchUnderflow, LeafAfterRemove, LeafMut, LeafRef, NodeId, NodeRef, SplitStep, SplitUp,
-    UnderflowLeaf,
+    BranchUnderflow, ChildPath, LeafAfterRemove, LeafMut, LeafRef, NodeId, NodeRef, SplitStep,
+    SplitUp, UnderflowLeaf,
 };
 pub(crate) use raw::{branch_cap, branch_min, leaf_cap, leaf_min};
 
