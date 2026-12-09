@@ -1,0 +1,6 @@
+name = "BPlusTreeVerification"
+version = "0.1.0"
+defaultTargets = ["BPlusTree"]
+
+[[lean_lib]]
+name = "BPlusTree"
