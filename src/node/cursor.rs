@@ -142,45 +142,16 @@ impl<K, V> RawCursor<K, V> {
         Some((b_ptr, idx))
     }
 
-    unsafe fn fmt_debug_entries(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
-    where
-        K: fmt::Debug,
-        V: fmt::Debug,
-    {
+    unsafe fn fmt_debug_with<T: fmt::Debug>(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        mut project: impl FnMut(LeafPtr<K, V>, usize) -> T,
+    ) -> fmt::Result {
         let mut copy = *self;
         let mut list = f.debug_list();
         // SAFETY: Caller guarantees shared read validity for remaining leaves.
         while let Some((ptr, idx)) = unsafe { copy.next_front() } {
-            let kv = unsafe { LeafNode::kv_at(ptr, idx) };
-            list.entry(&kv);
-        }
-        list.finish()
-    }
-
-    unsafe fn fmt_debug_keys(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
-    where
-        K: fmt::Debug,
-    {
-        let mut copy = *self;
-        let mut list = f.debug_list();
-        // SAFETY: Caller guarantees shared read validity for remaining leaves.
-        while let Some((ptr, idx)) = unsafe { copy.next_front() } {
-            let k = unsafe { LeafNode::key_at(ptr, idx) };
-            list.entry(&k);
-        }
-        list.finish()
-    }
-
-    unsafe fn fmt_debug_values(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
-    where
-        V: fmt::Debug,
-    {
-        let mut copy = *self;
-        let mut list = f.debug_list();
-        // SAFETY: Caller guarantees shared read validity for remaining leaves.
-        while let Some((ptr, idx)) = unsafe { copy.next_front() } {
-            let v = unsafe { LeafNode::val_at(ptr, idx) };
-            list.entry(&v);
+            list.entry(&project(ptr, idx));
         }
         list.finish()
     }
@@ -265,7 +236,7 @@ impl<'a, K, V> LeafCursor<'a, K, V> {
         V: fmt::Debug,
     {
         // SAFETY: `self` holds a shared borrow of the tree's leaves.
-        unsafe { self.raw.fmt_debug_entries(f) }
+        unsafe { self.raw.fmt_debug_with(f, |p, i| LeafNode::kv_at(p, i)) }
     }
 }
 
@@ -338,7 +309,7 @@ impl<'a, K, V> LeafCursorMut<'a, K, V> {
         V: fmt::Debug,
     {
         // SAFETY: `&self` guarantees no yielded `&mut V` is simultaneously active during `fmt`.
-        unsafe { self.raw.fmt_debug_entries(f) }
+        unsafe { self.raw.fmt_debug_with(f, |p, i| LeafNode::kv_at(p, i)) }
     }
 
     pub(crate) fn fmt_debug_values(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
@@ -346,7 +317,7 @@ impl<'a, K, V> LeafCursorMut<'a, K, V> {
         V: fmt::Debug,
     {
         // SAFETY: `&self` guarantees no yielded `&mut V` is simultaneously active during `fmt`.
-        unsafe { self.raw.fmt_debug_values(f) }
+        unsafe { self.raw.fmt_debug_with(f, |p, i| LeafNode::val_at(p, i)) }
     }
 }
 
@@ -474,80 +445,33 @@ impl<K, V> OwnedLeafCursor<K, V> {
 
     #[inline]
     pub(crate) fn next_front(&mut self) -> Option<(K, V)> {
-        let f_ptr = self.raw.front_leaf?;
-        let idx = self.raw.front_idx;
-        // SAFETY: `idx` is initialized and uniquely owned by `self`.
+        // SAFETY: All remaining leaves are uniquely owned by `self`.
+        let (f_ptr, idx) = unsafe { self.raw.next_front()? };
+        // SAFETY: `idx` is initialized and uniquely owned by `self`; `next_front` does not free `f_ptr`.
         let kv = unsafe { (f_ptr.keys_ptr().add(idx).read(), f_ptr.vals_ptr().add(idx).read()) };
-        let next_idx = idx + 1;
         self.len -= 1;
-
-        if next_idx < self.raw.front_limit {
-            self.raw.front_idx = next_idx;
-        } else if Some(f_ptr) == self.raw.back_leaf {
-            self.raw = RawCursor::empty();
-            // SAFETY: All elements of `f_ptr` have been moved out.
-            unsafe {
-                LeafNode::drop_range_and_dealloc(f_ptr, 0, 0);
-            }
-        } else {
-            // SAFETY: `f_ptr != back_leaf`, so `next` is `Some`.
-            let next_leaf = unsafe { LeafNode::next(f_ptr) };
-            self.raw.front_leaf = next_leaf;
-            self.raw.front_idx = 0;
-            self.raw.front_limit = if next_leaf == self.raw.back_leaf {
-                self.raw.back_idx
-            } else {
-                match next_leaf {
-                    // SAFETY: `n` is valid and owned by `self`.
-                    Some(n) => unsafe { LeafNode::len(n) },
-                    None => 0,
-                }
-            };
-            // SAFETY: All elements of `f_ptr` have been moved out.
+        if self.raw.front_leaf != Some(f_ptr) {
+            // SAFETY: `RawCursor::next_front` moved past `f_ptr`, so all entries have been moved out.
             unsafe {
                 LeafNode::drop_range_and_dealloc(f_ptr, 0, 0);
             }
         }
-
         Some(kv)
     }
 
     #[inline]
     pub(crate) fn next_back(&mut self) -> Option<(K, V)> {
-        let b_ptr = self.raw.back_leaf?;
-        let idx = self.raw.back_idx - 1;
-        // SAFETY: `idx` is initialized and uniquely owned by `self`.
+        // SAFETY: All remaining leaves are uniquely owned by `self`.
+        let (b_ptr, idx) = unsafe { self.raw.next_back()? };
+        // SAFETY: `idx` is initialized and uniquely owned by `self`; `next_back` does not free `b_ptr`.
         let kv = unsafe { (b_ptr.keys_ptr().add(idx).read(), b_ptr.vals_ptr().add(idx).read()) };
         self.len -= 1;
-
-        if self.raw.front_leaf == Some(b_ptr) {
-            if self.raw.front_idx == idx {
-                self.raw = RawCursor::empty();
-                // SAFETY: All elements of `b_ptr` have been moved out.
-                unsafe {
-                    LeafNode::drop_range_and_dealloc(b_ptr, 0, 0);
-                }
-            } else {
-                self.raw.back_idx = idx;
-                self.raw.front_limit = idx;
-            }
-        } else if idx == 0 {
-            // SAFETY: `front_leaf != b_ptr`, so `prev` is `Some`.
-            let prev_leaf = unsafe { LeafNode::prev(b_ptr) };
-            self.raw.back_leaf = prev_leaf;
-            // SAFETY: `prev_leaf` is `Some` and valid.
-            self.raw.back_idx = match prev_leaf {
-                Some(p) => unsafe { LeafNode::len(p) },
-                None => 0,
-            };
-            // SAFETY: All elements of `b_ptr` have been moved out.
+        if self.raw.back_leaf != Some(b_ptr) {
+            // SAFETY: `RawCursor::next_back` moved past `b_ptr`, so all entries have been moved out.
             unsafe {
                 LeafNode::drop_range_and_dealloc(b_ptr, 0, 0);
             }
-        } else {
-            self.raw.back_idx = idx;
         }
-
         Some(kv)
     }
 
@@ -557,7 +481,7 @@ impl<K, V> OwnedLeafCursor<K, V> {
         V: fmt::Debug,
     {
         // SAFETY: Remaining entries are initialized and uniquely owned by `self`.
-        unsafe { self.raw.fmt_debug_entries(f) }
+        unsafe { self.raw.fmt_debug_with(f, |p, i| LeafNode::kv_at(p, i)) }
     }
 
     pub(crate) fn fmt_debug_keys(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
@@ -565,7 +489,7 @@ impl<K, V> OwnedLeafCursor<K, V> {
         K: fmt::Debug,
     {
         // SAFETY: Remaining entries are initialized and uniquely owned by `self`.
-        unsafe { self.raw.fmt_debug_keys(f) }
+        unsafe { self.raw.fmt_debug_with(f, |p, i| LeafNode::key_at(p, i)) }
     }
 
     pub(crate) fn fmt_debug_values(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
@@ -573,6 +497,6 @@ impl<K, V> OwnedLeafCursor<K, V> {
         V: fmt::Debug,
     {
         // SAFETY: Remaining entries are initialized and uniquely owned by `self`.
-        unsafe { self.raw.fmt_debug_values(f) }
+        unsafe { self.raw.fmt_debug_with(f, |p, i| LeafNode::val_at(p, i)) }
     }
 }

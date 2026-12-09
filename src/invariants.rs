@@ -101,6 +101,39 @@ impl<K: Ord, V> BPlusTreeMap<K, V> {
     }
 }
 
+fn check_keys_and_bounds<K: Ord>(
+    kind: &str,
+    keys: &[K],
+    cap: usize,
+    min: usize,
+    is_root: bool,
+    lower_bound: Option<&K>,
+    upper_bound: Option<&K>,
+) {
+    let len = keys.len();
+    assert!(len <= cap, "{kind} overflow: {len} > {cap}");
+    if is_root {
+        assert!(len >= 1, "root {kind} must have >= 1 key");
+    } else {
+        assert!(len >= min, "non-root {kind} underflow: {len} < {min}");
+    }
+    for w in keys.windows(2) {
+        assert!(w[0] < w[1], "{kind} keys not strictly sorted");
+    }
+    if let Some(lo) = lower_bound {
+        assert!(
+            keys[0] >= *lo,
+            "{kind} key violates lower fence bound (expected >= sep)"
+        );
+    }
+    if let Some(hi) = upper_bound {
+        assert!(
+            *keys.last().unwrap() < *hi,
+            "{kind} key violates upper fence bound (expected < sep)"
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_node<'a, K: Ord, V>(
     node: NodeRef<'a, K, V>,
@@ -117,35 +150,19 @@ fn check_node<'a, K: Ord, V>(
             assert_eq!(expected_height, 0, "LeafNode found at non-zero height");
             assert_eq!(leaf.parent_id(), expected_parent, "LeafNode parent mismatch");
 
-            let len = leaf.len();
-            let lcap = leaf_cap::<K, V>();
-            let lmin = leaf_min::<K, V>();
-            assert!(len <= lcap, "LeafNode overflow: {len} > {lcap}");
-            if is_root {
-                assert!(len >= 1, "root LeafNode must have >= 1 entry");
-            } else {
-                assert!(len >= lmin, "non-root LeafNode underflow: {len} < {lmin}");
-            }
-
             let keys = leaf.keys();
-            for w in keys.windows(2) {
-                assert!(w[0] < w[1], "LeafNode keys not strictly sorted");
-            }
-            if let Some(lo) = lower_bound {
-                assert!(
-                    keys[0] >= *lo,
-                    "LeafNode key violates lower fence bound (expected >= sep)"
-                );
-            }
-            if let Some(hi) = upper_bound {
-                assert!(
-                    *keys.last().unwrap() < *hi,
-                    "LeafNode key violates upper fence bound (expected < sep)"
-                );
-            }
+            check_keys_and_bounds(
+                "LeafNode",
+                keys,
+                leaf_cap::<K, V>(),
+                leaf_min::<K, V>(),
+                is_root,
+                lower_bound,
+                upper_bound,
+            );
 
             dfs_leaves.push(leaf);
-            *total_len += len;
+            *total_len += keys.len();
         }
         NodeRef::Branch(branch) => {
             assert!(expected_height >= 1, "BranchNode found at expected height 0");
@@ -160,34 +177,19 @@ fn check_node<'a, K: Ord, V>(
                 "BranchNode parent mismatch"
             );
 
-            let len = branch.len();
-            let bcap = branch_cap::<K>();
-            let bmin = branch_min::<K>();
-            assert!(len <= bcap, "BranchNode overflow: {len} > {bcap}");
-            if is_root {
-                assert!(len >= 1, "root BranchNode must have >= 1 separator key");
-            } else {
-                assert!(len >= bmin, "non-root BranchNode underflow: {len} < {bmin}");
-            }
-
             let keys = branch.keys();
-            for w in keys.windows(2) {
-                assert!(w[0] < w[1], "BranchNode separator keys not strictly sorted");
-            }
-            if let Some(lo) = lower_bound {
-                assert!(
-                    keys[0] >= *lo,
-                    "BranchNode separator violates lower fence bound"
-                );
-            }
-            if let Some(hi) = upper_bound {
-                assert!(
-                    *keys.last().unwrap() < *hi,
-                    "BranchNode separator violates upper fence bound"
-                );
-            }
+            check_keys_and_bounds(
+                "BranchNode",
+                keys,
+                branch_cap::<K>(),
+                branch_min::<K>(),
+                is_root,
+                lower_bound,
+                upper_bound,
+            );
 
             let my_id = branch.id();
+            let len = keys.len();
             for i in 0..=len {
                 let child = branch.child_at(i);
                 let child_lo = if i == 0 { lower_bound } else { Some(&keys[i - 1]) };

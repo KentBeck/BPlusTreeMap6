@@ -27,10 +27,25 @@ const fn max_usize(a: usize, b: usize) -> usize {
     if a > b { a } else { b }
 }
 
+#[cfg(not(feature = "small-nodes"))]
+#[inline]
+const fn clamp_even_cap(raw: usize, min_cap: usize, max_cap: usize) -> usize {
+    let clamped = if raw < min_cap {
+        min_cap
+    } else if raw > max_cap {
+        max_cap
+    } else {
+        raw
+    };
+    let even = clamped & !1;
+    if even < min_cap { min_cap } else { even }
+}
+
 /// Compile-time adaptive `LeafNode` capacity for `(K, V)` (always even and `>= 4`).
 ///
 /// Targets ~256 bytes of keys per leaf (keeping SoA key search cache-hot even for large `V`),
 /// while capping total leaf payload at 8 KiB so huge types stay compact.
+#[cfg_attr(feature = "small-nodes", allow(clippy::extra_unused_type_parameters))]
 pub(crate) const fn leaf_cap<K, V>() -> usize {
     #[cfg(feature = "small-nodes")]
     {
@@ -62,15 +77,7 @@ pub(crate) const fn leaf_cap<K, V>() -> usize {
         } else {
             by_payload
         };
-        let clamped = if raw < MIN_CAP {
-            MIN_CAP
-        } else if raw > MAX_CAP {
-            MAX_CAP
-        } else {
-            raw
-        };
-        let even = clamped & !1;
-        if even < MIN_CAP { MIN_CAP } else { even }
+        clamp_even_cap(raw, MIN_CAP, MAX_CAP)
     }
 }
 
@@ -83,6 +90,7 @@ pub(crate) const fn leaf_min<K, V>() -> usize {
 /// Compile-time adaptive `BranchNode` separator capacity for `K` (always even and `>= 4`).
 ///
 /// Targets 4 KiB of `(K, child_ptr)` payload per `BranchNode` (e.g., 256 for `u64`, 128 for `String`).
+#[cfg_attr(feature = "small-nodes", allow(clippy::extra_unused_type_parameters))]
 pub(crate) const fn branch_cap<K>() -> usize {
     #[cfg(feature = "small-nodes")]
     {
@@ -95,16 +103,7 @@ pub(crate) const fn branch_cap<K>() -> usize {
         const MIN_CAP: usize = 4;
 
         let slot_size = size_of::<K>().saturating_add(size_of::<ErasedPtr>());
-        let raw = TARGET_BRANCH_BYTES / slot_size;
-        let clamped = if raw < MIN_CAP {
-            MIN_CAP
-        } else if raw > MAX_CAP {
-            MAX_CAP
-        } else {
-            raw
-        };
-        let even = clamped & !1;
-        if even < MIN_CAP { MIN_CAP } else { even }
+        clamp_even_cap(TARGET_BRANCH_BYTES / slot_size, MIN_CAP, MAX_CAP)
     }
 }
 
@@ -348,26 +347,14 @@ impl<T> Drop for SliceDropGuard<T> {
     }
 }
 
-/// Helper guard ensuring a `LeafNode` block is deallocated even if dropping entries panics.
-struct LeafBlockDeallocGuard<K, V>(LeafPtr<K, V>);
+/// Helper guard ensuring a node heap block is deallocated even if dropping its elements panics.
+struct BlockDeallocGuard(*mut u8, Layout);
 
-impl<K, V> Drop for LeafBlockDeallocGuard<K, V> {
+impl Drop for BlockDeallocGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.0` was allocated with `LeafSpec::<K, V>::LAYOUT` and is uniquely owned.
+        // SAFETY: Caller passes a uniquely owned block allocated with `self.1`.
         unsafe {
-            dealloc(self.0.base(), LeafSpec::<K, V>::LAYOUT);
-        }
-    }
-}
-
-/// Helper guard ensuring a `BranchNode` block is deallocated even if dropping keys panics.
-struct BranchBlockDeallocGuard<K, V>(BranchPtr<K, V>);
-
-impl<K, V> Drop for BranchBlockDeallocGuard<K, V> {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was allocated with `BranchSpec::<K, V>::LAYOUT` and is uniquely owned.
-        unsafe {
-            dealloc(self.0.base(), BranchSpec::<K, V>::LAYOUT);
+            dealloc(self.0, self.1);
         }
     }
 }
@@ -378,6 +365,22 @@ impl<K, V> NodePtr<K, V> {
         match self {
             NodePtr::Leaf(p) => p.to_erased(),
             NodePtr::Branch(p) => p.to_erased(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn unwrap_leaf(self) -> LeafPtr<K, V> {
+        match self {
+            NodePtr::Leaf(p) => p,
+            NodePtr::Branch(_) => unreachable!("expected LeafNode child"),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn unwrap_branch(self) -> BranchPtr<K, V> {
+        match self {
+            NodePtr::Branch(p) => p,
+            NodePtr::Leaf(_) => unreachable!("expected BranchNode child"),
         }
     }
 
@@ -403,26 +406,29 @@ impl<K, V> NodePtr<K, V> {
         }
     }
 
-    /// Recursively drops and deallocates the entire subtree rooted at `self` (panic-safe).
+    /// Panic-safely drops and deallocates all `BranchNode`s (and `LeafNode`s when `DROP_LEAVES`)
+    /// in the subtree rooted at `self`.
     ///
     /// # Safety
     /// `self` must be the unique owning root of a valid subtree whose nodes are not aliased.
-    pub(crate) unsafe fn drop_subtree(self) {
+    unsafe fn drop_nodes<const DROP_LEAVES: bool>(self) {
         match self {
             NodePtr::Leaf(leaf) => {
-                // SAFETY: `leaf` is uniquely owned.
-                unsafe {
-                    LeafNode::dealloc(leaf);
+                if DROP_LEAVES {
+                    // SAFETY: `leaf` is uniquely owned.
+                    unsafe {
+                        LeafNode::dealloc(leaf);
+                    }
                 }
             }
             NodePtr::Branch(branch) => {
-                struct BranchDropGuard<K, V> {
+                struct BranchDropGuard<K, V, const DROP_LEAVES: bool> {
                     branch: BranchPtr<K, V>,
                     next_child: usize,
                     num_children: usize,
                     height: u16,
                 }
-                impl<K, V> BranchDropGuard<K, V> {
+                impl<K, V, const DROP_LEAVES: bool> BranchDropGuard<K, V, DROP_LEAVES> {
                     fn drop_remaining(&mut self) {
                         while self.next_child < self.num_children {
                             let i = self.next_child;
@@ -438,12 +444,12 @@ impl<K, V> NodePtr<K, V> {
                             };
                             // SAFETY: Each child is uniquely owned by this subtree.
                             unsafe {
-                                child.drop_subtree();
+                                child.drop_nodes::<DROP_LEAVES>();
                             }
                         }
                     }
                 }
-                impl<K, V> Drop for BranchDropGuard<K, V> {
+                impl<K, V, const DROP_LEAVES: bool> Drop for BranchDropGuard<K, V, DROP_LEAVES> {
                     fn drop(&mut self) {
                         struct FinalBranchFree<K, V>(BranchPtr<K, V>);
                         impl<K, V> Drop for FinalBranchFree<K, V> {
@@ -464,14 +470,30 @@ impl<K, V> NodePtr<K, V> {
                     let h = &*branch.hdr_ptr();
                     (h.len as usize + 1, h.height)
                 };
-                let mut guard = BranchDropGuard {
+                let mut guard = BranchDropGuard::<K, V, DROP_LEAVES> {
                     branch,
                     next_child: 0,
-                    num_children,
+                    num_children: if !DROP_LEAVES && height == 1 {
+                        0
+                    } else {
+                        num_children
+                    },
                     height,
                 };
                 guard.drop_remaining();
             }
+        }
+    }
+
+    /// Recursively drops and deallocates the entire subtree rooted at `self` (panic-safe).
+    ///
+    /// # Safety
+    /// `self` must be the unique owning root of a valid subtree whose nodes are not aliased.
+    #[inline]
+    pub(crate) unsafe fn drop_subtree(self) {
+        // SAFETY: Same preconditions as `drop_nodes::<true>`.
+        unsafe {
+            self.drop_nodes::<true>();
         }
     }
 
@@ -480,60 +502,12 @@ impl<K, V> NodePtr<K, V> {
     ///
     /// # Safety
     /// `self` must be the unique owning root of a valid subtree whose `BranchNode`s are not aliased.
+    #[inline]
     pub(crate) unsafe fn free_branches_only(self) {
-        let NodePtr::Branch(branch) = self else {
-            return;
-        };
-
-        struct BranchOnlyGuard<K, V> {
-            branch: BranchPtr<K, V>,
-            next_child: usize,
-            num_children: usize,
+        // SAFETY: Same preconditions as `drop_nodes::<false>`.
+        unsafe {
+            self.drop_nodes::<false>();
         }
-        impl<K, V> BranchOnlyGuard<K, V> {
-            fn free_remaining(&mut self) {
-                while self.next_child < self.num_children {
-                    let i = self.next_child;
-                    self.next_child += 1;
-                    // SAFETY: Only constructed with `num_children > 0` when `height > 1`.
-                    let child = unsafe {
-                        let raw = *self.branch.children_ptr().add(i);
-                        NodePtr::Branch(BranchPtr::<K, V>::from_erased(raw))
-                    };
-                    // SAFETY: Each child branch is uniquely owned by this subtree.
-                    unsafe {
-                        child.free_branches_only();
-                    }
-                }
-            }
-        }
-        impl<K, V> Drop for BranchOnlyGuard<K, V> {
-            fn drop(&mut self) {
-                struct FinalBranchFree<K, V>(BranchPtr<K, V>);
-                impl<K, V> Drop for FinalBranchFree<K, V> {
-                    fn drop(&mut self) {
-                        // SAFETY: `self.0` is uniquely owned.
-                        unsafe {
-                            BranchNode::dealloc(self.0);
-                        }
-                    }
-                }
-                let _free_branch = FinalBranchFree(self.branch);
-                self.free_remaining();
-            }
-        }
-
-        // SAFETY: `branch` is valid and uniquely owned.
-        let (num_children, height) = unsafe {
-            let h = &*branch.hdr_ptr();
-            (h.len as usize + 1, h.height)
-        };
-        let mut guard = BranchOnlyGuard {
-            branch,
-            next_child: 0,
-            num_children: if height > 1 { num_children } else { 0 },
-        };
-        guard.free_remaining();
     }
 
     /// Deep-clones the subtree rooted at `self` without requiring `K: Ord`, linking cloned
@@ -727,7 +701,7 @@ impl LeafNode {
         end: usize,
     ) {
         debug_assert!(start <= end && end <= LeafSpec::<K, V>::CAP);
-        let _block_guard = LeafBlockDeallocGuard(ptr);
+        let _block_guard = BlockDeallocGuard(ptr.base(), LeafSpec::<K, V>::LAYOUT);
         // SAFETY: `ptr` is uniquely owned.
         unsafe {
             (*ptr.hdr_ptr()).len = 0;
@@ -835,6 +809,55 @@ impl LeafNode {
         unsafe { core::mem::replace(Self::val_mut_at(ptr, idx), val) }
     }
 
+    /// Copies `count` `(key, val)` slots from `src[src_idx..]` into distinct `dst[dst_idx..]`.
+    ///
+    /// # Safety
+    /// `src` and `dst` must be distinct, exclusively accessible leaves with valid slot ranges.
+    #[inline]
+    pub(crate) unsafe fn copy_kv_nonoverlapping<K, V>(
+        src: LeafPtr<K, V>,
+        src_idx: usize,
+        dst: LeafPtr<K, V>,
+        dst_idx: usize,
+        count: usize,
+    ) {
+        if count > 0 {
+            // SAFETY: Distinct leaves and in-bounds slot ranges guaranteed by caller.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    src.keys_ptr().add(src_idx),
+                    dst.keys_ptr().add(dst_idx),
+                    count,
+                );
+                ptr::copy_nonoverlapping(
+                    src.vals_ptr().add(src_idx),
+                    dst.vals_ptr().add(dst_idx),
+                    count,
+                );
+            }
+        }
+    }
+
+    /// Shifts `count` `(key, val)` slots within `ptr` from `src_idx` to `dst_idx` (may overlap).
+    ///
+    /// # Safety
+    /// `ptr` must be exclusively accessible with valid in-bounds slot ranges.
+    #[inline]
+    pub(crate) unsafe fn shift_kv<K, V>(
+        ptr: LeafPtr<K, V>,
+        src_idx: usize,
+        dst_idx: usize,
+        count: usize,
+    ) {
+        if count > 0 {
+            // SAFETY: Exclusive access and in-bounds slot ranges guaranteed by caller.
+            unsafe {
+                ptr::copy(ptr.keys_ptr().add(src_idx), ptr.keys_ptr().add(dst_idx), count);
+                ptr::copy(ptr.vals_ptr().add(src_idx), ptr.vals_ptr().add(dst_idx), count);
+            }
+        }
+    }
+
     /// Inserts `(key, val)` at `idx`, shifting `idx..len` right by 1.
     ///
     /// # Safety
@@ -845,15 +868,9 @@ impl LeafNode {
             let len = Self::len(ptr);
             debug_assert!(len < LeafSpec::<K, V>::CAP);
             debug_assert!(idx <= len);
-            let k_base = ptr.keys_ptr();
-            let v_base = ptr.vals_ptr();
-            let tail = len - idx;
-            if tail > 0 {
-                ptr::copy(k_base.add(idx), k_base.add(idx + 1), tail);
-                ptr::copy(v_base.add(idx), v_base.add(idx + 1), tail);
-            }
-            k_base.add(idx).write(key);
-            v_base.add(idx).write(val);
+            Self::shift_kv(ptr, idx, idx + 1, len - idx);
+            ptr.keys_ptr().add(idx).write(key);
+            ptr.vals_ptr().add(idx).write(val);
             (*ptr.hdr_ptr()).len = (len + 1) as u16;
         }
     }
@@ -867,15 +884,9 @@ impl LeafNode {
         unsafe {
             let len = Self::len(ptr);
             debug_assert!(idx < len);
-            let k_base = ptr.keys_ptr();
-            let v_base = ptr.vals_ptr();
-            let k = k_base.add(idx).read();
-            let v = v_base.add(idx).read();
-            let tail = len - idx - 1;
-            if tail > 0 {
-                ptr::copy(k_base.add(idx + 1), k_base.add(idx), tail);
-                ptr::copy(v_base.add(idx + 1), v_base.add(idx), tail);
-            }
+            let k = ptr.keys_ptr().add(idx).read();
+            let v = ptr.vals_ptr().add(idx).read();
+            Self::shift_kv(ptr, idx + 1, idx, len - idx - 1);
             (*ptr.hdr_ptr()).len = (len - 1) as u16;
             (k, v)
         }
@@ -913,38 +924,22 @@ impl LeafNode {
             };
 
             let right_ptr = Self::alloc::<K, V>();
-            let lk = self_ptr.keys_ptr();
-            let lv = self_ptr.vals_ptr();
-            let rk = right_ptr.keys_ptr();
-            let rv = right_ptr.vals_ptr();
 
             if idx < split_at {
                 let move_start = split_at - 1;
                 debug_assert_eq!(cap - move_start, right_len);
-                ptr::copy_nonoverlapping(lk.add(move_start), rk, right_len);
-                ptr::copy_nonoverlapping(lv.add(move_start), rv, right_len);
-
-                let shift = move_start - idx;
-                if shift > 0 {
-                    ptr::copy(lk.add(idx), lk.add(idx + 1), shift);
-                    ptr::copy(lv.add(idx), lv.add(idx + 1), shift);
-                }
-                lk.add(idx).write(key);
-                lv.add(idx).write(val);
+                Self::copy_kv_nonoverlapping(self_ptr, move_start, right_ptr, 0, right_len);
+                Self::shift_kv(self_ptr, idx, idx + 1, move_start - idx);
+                self_ptr.keys_ptr().add(idx).write(key);
+                self_ptr.vals_ptr().add(idx).write(val);
             } else {
                 let right_idx = idx - split_at;
                 let right_after = cap - idx;
                 debug_assert_eq!(right_idx + 1 + right_after, right_len);
-                if right_idx > 0 {
-                    ptr::copy_nonoverlapping(lk.add(split_at), rk, right_idx);
-                    ptr::copy_nonoverlapping(lv.add(split_at), rv, right_idx);
-                }
-                rk.add(right_idx).write(key);
-                rv.add(right_idx).write(val);
-                if right_after > 0 {
-                    ptr::copy_nonoverlapping(lk.add(idx), rk.add(right_idx + 1), right_after);
-                    ptr::copy_nonoverlapping(lv.add(idx), rv.add(right_idx + 1), right_after);
-                }
+                Self::copy_kv_nonoverlapping(self_ptr, split_at, right_ptr, 0, right_idx);
+                right_ptr.keys_ptr().add(right_idx).write(key);
+                right_ptr.vals_ptr().add(right_idx).write(val);
+                Self::copy_kv_nonoverlapping(self_ptr, idx, right_ptr, right_idx + 1, right_after);
             }
 
             (*self_ptr.hdr_ptr()).len = split_at as u16;
@@ -978,16 +973,7 @@ impl LeafNode {
             debug_assert!(l_len + r_len <= LeafSpec::<K, V>::CAP);
 
             if r_len > 0 {
-                ptr::copy_nonoverlapping(
-                    right_ptr.keys_ptr(),
-                    left_ptr.keys_ptr().add(l_len),
-                    r_len,
-                );
-                ptr::copy_nonoverlapping(
-                    right_ptr.vals_ptr(),
-                    left_ptr.vals_ptr().add(l_len),
-                    r_len,
-                );
+                Self::copy_kv_nonoverlapping(right_ptr, 0, left_ptr, l_len, r_len);
                 (*left_ptr.hdr_ptr()).len = (l_len + r_len) as u16;
                 (*right_ptr.hdr_ptr()).len = 0;
             }
@@ -1083,7 +1069,7 @@ impl BranchNode {
     /// `ptr` must have been allocated by `BranchNode::alloc` and must be uniquely owned.
     #[inline]
     pub(crate) unsafe fn dealloc<K, V>(ptr: BranchPtr<K, V>) {
-        let _block_guard = BranchBlockDeallocGuard(ptr);
+        let _block_guard = BlockDeallocGuard(ptr.base(), BranchSpec::<K, V>::LAYOUT);
         // SAFETY: `ptr` is uniquely owned.
         unsafe {
             let len = (*ptr.hdr_ptr()).len as usize;
@@ -1353,14 +1339,8 @@ impl BranchNode {
     pub(crate) unsafe fn rotate_from_left<K, V>(parent_ptr: BranchPtr<K, V>, key_idx: usize) {
         // SAFETY: Caller guarantees exclusive access and branch children.
         unsafe {
-            let left_ptr = match Self::child_at(parent_ptr, key_idx) {
-                NodePtr::Branch(b) => b,
-                NodePtr::Leaf(_) => unreachable!("rotate_from_left requires branch children"),
-            };
-            let right_ptr = match Self::child_at(parent_ptr, key_idx + 1) {
-                NodePtr::Branch(b) => b,
-                NodePtr::Leaf(_) => unreachable!("rotate_from_left requires branch children"),
-            };
+            let left_ptr = Self::child_at(parent_ptr, key_idx).unwrap_branch();
+            let right_ptr = Self::child_at(parent_ptr, key_idx + 1).unwrap_branch();
             let parent_sep = parent_ptr.keys_ptr().add(key_idx).read();
 
             let l_len = Self::len(left_ptr);
@@ -1394,14 +1374,8 @@ impl BranchNode {
     pub(crate) unsafe fn rotate_from_right<K, V>(parent_ptr: BranchPtr<K, V>, key_idx: usize) {
         // SAFETY: Caller guarantees exclusive access and branch children.
         unsafe {
-            let left_ptr = match Self::child_at(parent_ptr, key_idx) {
-                NodePtr::Branch(b) => b,
-                NodePtr::Leaf(_) => unreachable!("rotate_from_right requires branch children"),
-            };
-            let right_ptr = match Self::child_at(parent_ptr, key_idx + 1) {
-                NodePtr::Branch(b) => b,
-                NodePtr::Leaf(_) => unreachable!("rotate_from_right requires branch children"),
-            };
+            let left_ptr = Self::child_at(parent_ptr, key_idx).unwrap_branch();
+            let right_ptr = Self::child_at(parent_ptr, key_idx + 1).unwrap_branch();
             let parent_sep = parent_ptr.keys_ptr().add(key_idx).read();
 
             let l_len = Self::len(left_ptr);

@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 
 use super::TreeStorage;
 use super::raw::{
-    BranchNode, BranchPtr, LeafNode, LeafPtr, NodePtr, branch_min, leaf_cap, leaf_min,
+    BranchNode, BranchPtr, ErasedPtr, LeafNode, LeafPtr, NodePtr, branch_min, leaf_cap, leaf_min,
 };
 
 /// Opaque identity token for comparing node addresses in invariant checks without exposing
@@ -54,6 +54,27 @@ impl ChildPath {
             self.depth = next as u8;
             Some(self.indices[next] as usize)
         }
+    }
+}
+
+/// Pops `child`'s slot index in `parent` from `path` in O(1), falling back to scanning `parent`.
+///
+/// # Safety
+/// `parent` must be the valid parent `BranchNode` of `child`.
+#[inline]
+unsafe fn pop_child_idx<K, V>(
+    path: &mut Option<ChildPath>,
+    parent: BranchPtr<K, V>,
+    child: ErasedPtr,
+) -> usize {
+    match path.as_mut().and_then(ChildPath::pop) {
+        Some(i) => {
+            // SAFETY: Caller guarantees `parent` is the valid parent of `child`.
+            debug_assert_eq!(i, unsafe { BranchNode::index_of_child(parent, child) });
+            i
+        }
+        // SAFETY: Caller guarantees `parent` is the valid parent of `child`.
+        None => unsafe { BranchNode::index_of_child(parent, child) },
     }
 }
 
@@ -177,12 +198,6 @@ impl<'a, K, V> BranchRef<'a, K, V> {
     #[inline]
     pub(crate) fn id(self) -> NodeId {
         NodeId(self.ptr.addr())
-    }
-
-    #[inline]
-    pub(crate) fn len(self) -> usize {
-        // SAFETY: `self.ptr` is valid for `'a`.
-        unsafe { BranchNode::len(self.ptr) }
     }
 
     #[inline]
@@ -340,17 +355,8 @@ impl<'a, K, V> LeafMut<'a, K, V> {
         // SAFETY: Exclusive access to `self.ptr` and its parent.
         let parent = unsafe { LeafNode::parent(self.ptr) };
         let parent_idx = match parent {
-            Some(p) => match path.as_mut().and_then(ChildPath::pop) {
-                Some(i) => {
-                    // SAFETY: `p` is the valid parent `BranchNode` of `self.ptr`.
-                    debug_assert_eq!(i, unsafe {
-                        BranchNode::index_of_child(p, self.ptr.to_erased())
-                    });
-                    i
-                }
-                // SAFETY: `p` is the valid parent `BranchNode` of `self.ptr`.
-                None => unsafe { BranchNode::index_of_child(p, self.ptr.to_erased()) },
-            },
+            // SAFETY: `p` is the valid parent `BranchNode` of `self.ptr`.
+            Some(p) => unsafe { pop_child_idx(&mut path, p, self.ptr.to_erased()) },
             None => 0,
         };
 
@@ -418,19 +424,9 @@ impl<'a, K, V> LeafMut<'a, K, V> {
             }
             Some(parent_ptr) => {
                 if new_len < leaf_min::<K, V>() {
-                    let child_idx = match path.as_mut().and_then(ChildPath::pop) {
-                        Some(i) => {
-                            // SAFETY: `parent_ptr` is the valid parent `BranchNode` of `self.ptr`.
-                            debug_assert_eq!(i, unsafe {
-                                BranchNode::index_of_child(parent_ptr, self.ptr.to_erased())
-                            });
-                            i
-                        }
-                        // SAFETY: `parent_ptr` is the valid parent `BranchNode` of `self.ptr`.
-                        None => unsafe {
-                            BranchNode::index_of_child(parent_ptr, self.ptr.to_erased())
-                        },
-                    };
+                    // SAFETY: `parent_ptr` is the valid parent `BranchNode` of `self.ptr`.
+                    let child_idx =
+                        unsafe { pop_child_idx(&mut path, parent_ptr, self.ptr.to_erased()) };
                     LeafAfterRemove::Underflow(UnderflowLeaf {
                         storage: self.storage,
                         leaf_ptr: self.ptr,
@@ -513,17 +509,8 @@ impl<'a, K, V> SplitUp<'a, K, V> {
         // SAFETY: Exclusive access to `branch_ptr` and its grandparent.
         let grandparent = unsafe { BranchNode::parent(branch_ptr) };
         let gp_idx = match grandparent {
-            Some(gp) => match self.path.as_mut().and_then(ChildPath::pop) {
-                Some(i) => {
-                    // SAFETY: `gp` is the valid parent `BranchNode` of `branch_ptr`.
-                    debug_assert_eq!(i, unsafe {
-                        BranchNode::index_of_child(gp, branch_ptr.to_erased())
-                    });
-                    i
-                }
-                // SAFETY: `gp` is the valid parent `BranchNode` of `branch_ptr`.
-                None => unsafe { BranchNode::index_of_child(gp, branch_ptr.to_erased()) },
-            },
+            // SAFETY: `gp` is the valid parent `BranchNode` of `branch_ptr`.
+            Some(gp) => unsafe { pop_child_idx(&mut self.path, gp, branch_ptr.to_erased()) },
             None => 0,
         };
 
@@ -568,14 +555,8 @@ impl<'a, K, V> UnderflowLeaf<'a, K, V> {
     pub(crate) fn right_sibling_len(&self) -> Option<usize> {
         // SAFETY: Exclusive access to `self.parent_ptr` and its children.
         unsafe {
-            if self.child_idx < BranchNode::len(self.parent_ptr) {
-                match BranchNode::child_at(self.parent_ptr, self.child_idx + 1) {
-                    NodePtr::Leaf(r) => Some(LeafNode::len(r)),
-                    NodePtr::Branch(_) => unreachable!("leaf parent must have leaf children"),
-                }
-            } else {
-                None
-            }
+            (self.child_idx < BranchNode::len(self.parent_ptr))
+                .then(|| LeafNode::len(BranchNode::child_at(self.parent_ptr, self.child_idx + 1).unwrap_leaf()))
         }
     }
 
@@ -583,14 +564,8 @@ impl<'a, K, V> UnderflowLeaf<'a, K, V> {
     pub(crate) fn left_sibling_len(&self) -> Option<usize> {
         // SAFETY: Exclusive access to `self.parent_ptr` and its children.
         unsafe {
-            if self.child_idx > 0 {
-                match BranchNode::child_at(self.parent_ptr, self.child_idx - 1) {
-                    NodePtr::Leaf(l) => Some(LeafNode::len(l)),
-                    NodePtr::Branch(_) => unreachable!("leaf parent must have leaf children"),
-                }
-            } else {
-                None
-            }
+            (self.child_idx > 0)
+                .then(|| LeafNode::len(BranchNode::child_at(self.parent_ptr, self.child_idx - 1).unwrap_leaf()))
         }
     }
 
@@ -601,10 +576,7 @@ impl<'a, K, V> UnderflowLeaf<'a, K, V> {
     {
         // SAFETY: Exclusive access to `parent_ptr`, `leaf_ptr`, and distinct `right_leaf`.
         unsafe {
-            let right_leaf = match BranchNode::child_at(self.parent_ptr, self.child_idx + 1) {
-                NodePtr::Leaf(p) => p,
-                NodePtr::Branch(_) => unreachable!("leaf parent must have leaf children"),
-            };
+            let right_leaf = BranchNode::child_at(self.parent_ptr, self.child_idx + 1).unwrap_leaf();
             let new_sep = LeafNode::borrow_from_right(self.leaf_ptr, right_leaf);
             BranchNode::replace_key(self.parent_ptr, self.child_idx, new_sep);
         }
@@ -618,10 +590,7 @@ impl<'a, K, V> UnderflowLeaf<'a, K, V> {
     {
         // SAFETY: Exclusive access to `parent_ptr`, `leaf_ptr`, and distinct `left_leaf`.
         let l_len = unsafe {
-            let left_leaf = match BranchNode::child_at(self.parent_ptr, self.child_idx - 1) {
-                NodePtr::Leaf(p) => p,
-                NodePtr::Branch(_) => unreachable!("leaf parent must have leaf children"),
-            };
+            let left_leaf = BranchNode::child_at(self.parent_ptr, self.child_idx - 1).unwrap_leaf();
             let new_sep = LeafNode::borrow_from_left(left_leaf, self.leaf_ptr);
             BranchNode::replace_key(self.parent_ptr, self.child_idx - 1, new_sep);
             LeafNode::len(self.leaf_ptr)
@@ -644,10 +613,8 @@ impl<'a, K, V> UnderflowLeaf<'a, K, V> {
         // SAFETY: Exclusive access to `parent_ptr`, `leaf_ptr`, and the chosen sibling leaf.
         let saved_next = unsafe {
             if self.child_idx > 0 {
-                let left_leaf = match BranchNode::child_at(self.parent_ptr, self.child_idx - 1) {
-                    NodePtr::Leaf(p) => p,
-                    NodePtr::Branch(_) => unreachable!("leaf parent must have leaf children"),
-                };
+                let left_leaf =
+                    BranchNode::child_at(self.parent_ptr, self.child_idx - 1).unwrap_leaf();
                 let old_left_len = LeafNode::len(left_leaf);
                 LeafNode::merge_from_right(left_leaf, self.leaf_ptr);
                 if self.storage.last_leaf == Some(self.leaf_ptr) {
@@ -665,10 +632,7 @@ impl<'a, K, V> UnderflowLeaf<'a, K, V> {
                     LeafNode::next(left_leaf).map(|n| (n, 0))
                 }
             } else {
-                let right_leaf = match BranchNode::child_at(self.parent_ptr, 1) {
-                    NodePtr::Leaf(p) => p,
-                    NodePtr::Branch(_) => unreachable!("leaf parent must have leaf children"),
-                };
+                let right_leaf = BranchNode::child_at(self.parent_ptr, 1).unwrap_leaf();
                 LeafNode::merge_from_right(self.leaf_ptr, right_leaf);
                 if self.storage.last_leaf == Some(right_leaf) {
                     self.storage.last_leaf = Some(self.leaf_ptr);
@@ -705,17 +669,8 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
     ) -> Self {
         // SAFETY: `branch_ptr` and its parent are valid in `storage`.
         let parent = unsafe { BranchNode::parent(branch_ptr) }.map(|parent_ptr| {
-            let child_idx = match path.as_mut().and_then(ChildPath::pop) {
-                Some(i) => {
-                    // SAFETY: `parent_ptr` is the valid parent of `branch_ptr`.
-                    debug_assert_eq!(i, unsafe {
-                        BranchNode::index_of_child(parent_ptr, branch_ptr.to_erased())
-                    });
-                    i
-                }
-                // SAFETY: `parent_ptr` is the valid parent of `branch_ptr`.
-                None => unsafe { BranchNode::index_of_child(parent_ptr, branch_ptr.to_erased()) },
-            };
+            // SAFETY: `parent_ptr` is the valid parent of `branch_ptr`.
+            let child_idx = unsafe { pop_child_idx(&mut path, parent_ptr, branch_ptr.to_erased()) };
             (parent_ptr, child_idx)
         });
         Self {
@@ -748,14 +703,8 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
         let (parent_ptr, child_idx) = self.parent?;
         // SAFETY: Exclusive access via `self.storage`.
         unsafe {
-            if child_idx < BranchNode::len(parent_ptr) {
-                match BranchNode::child_at(parent_ptr, child_idx + 1) {
-                    NodePtr::Branch(r) => Some(BranchNode::len(r)),
-                    NodePtr::Leaf(_) => unreachable!("branch parent must have branch children"),
-                }
-            } else {
-                None
-            }
+            (child_idx < BranchNode::len(parent_ptr))
+                .then(|| BranchNode::len(BranchNode::child_at(parent_ptr, child_idx + 1).unwrap_branch()))
         }
     }
 
@@ -764,14 +713,8 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
         let (parent_ptr, child_idx) = self.parent?;
         // SAFETY: Exclusive access via `self.storage`.
         unsafe {
-            if child_idx > 0 {
-                match BranchNode::child_at(parent_ptr, child_idx - 1) {
-                    NodePtr::Branch(l) => Some(BranchNode::len(l)),
-                    NodePtr::Leaf(_) => unreachable!("branch parent must have branch children"),
-                }
-            } else {
-                None
-            }
+            (child_idx > 0)
+                .then(|| BranchNode::len(BranchNode::child_at(parent_ptr, child_idx - 1).unwrap_branch()))
         }
     }
 
@@ -823,19 +766,13 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
         // SAFETY: Exclusive access via `self.storage`.
         unsafe {
             if child_idx > 0 {
-                let left_branch = match BranchNode::child_at(parent_ptr, child_idx - 1) {
-                    NodePtr::Branch(p) => p,
-                    NodePtr::Leaf(_) => unreachable!("branch parent must have branch children"),
-                };
+                let left_branch = BranchNode::child_at(parent_ptr, child_idx - 1).unwrap_branch();
                 let (sep, _removed) =
                     BranchNode::remove_key_and_right_child(parent_ptr, child_idx - 1);
                 BranchNode::merge_from_right(left_branch, self.branch_ptr, sep);
                 BranchNode::dealloc(self.branch_ptr);
             } else {
-                let right_branch = match BranchNode::child_at(parent_ptr, 1) {
-                    NodePtr::Branch(p) => p,
-                    NodePtr::Leaf(_) => unreachable!("branch parent must have branch children"),
-                };
+                let right_branch = BranchNode::child_at(parent_ptr, 1).unwrap_branch();
                 let (sep, _removed) = BranchNode::remove_key_and_right_child(parent_ptr, 0);
                 BranchNode::merge_from_right(self.branch_ptr, right_branch, sep);
                 BranchNode::dealloc(right_branch);

@@ -113,23 +113,14 @@ unsafe fn rebalance_leaf_pair<K, V>(left_ptr: LeafPtr<K, V>, right_ptr: LeafPtr<
         let target_left = total / 2;
         let target_right = total - target_left;
 
-        let lk = left_ptr.keys_ptr();
-        let lv = left_ptr.vals_ptr();
-        let rk = right_ptr.keys_ptr();
-        let rv = right_ptr.vals_ptr();
-
         if l_len < target_left {
             let move_n = target_left - l_len;
-            ptr::copy_nonoverlapping(rk, lk.add(l_len), move_n);
-            ptr::copy_nonoverlapping(rv, lv.add(l_len), move_n);
-            ptr::copy(rk.add(move_n), rk, target_right);
-            ptr::copy(rv.add(move_n), rv, target_right);
+            LeafNode::copy_kv_nonoverlapping(right_ptr, 0, left_ptr, l_len, move_n);
+            LeafNode::shift_kv(right_ptr, move_n, 0, target_right);
         } else if l_len > target_left {
             let move_n = l_len - target_left;
-            ptr::copy(rk, rk.add(move_n), r_len);
-            ptr::copy(rv, rv.add(move_n), r_len);
-            ptr::copy_nonoverlapping(lk.add(target_left), rk, move_n);
-            ptr::copy_nonoverlapping(lv.add(target_left), rv, move_n);
+            LeafNode::shift_kv(right_ptr, 0, move_n, r_len);
+            LeafNode::copy_kv_nonoverlapping(left_ptr, target_left, right_ptr, 0, move_n);
         }
 
         (*left_ptr.hdr_ptr()).len = target_left as u16;
@@ -616,16 +607,7 @@ where
                 } else {
                     let right_leaf = LeafNode::alloc::<K, V>();
                     let right_len = leaf_len - split_idx;
-                    ptr::copy_nonoverlapping(
-                        split_leaf.keys_ptr().add(split_idx),
-                        right_leaf.keys_ptr(),
-                        right_len,
-                    );
-                    ptr::copy_nonoverlapping(
-                        split_leaf.vals_ptr().add(split_idx),
-                        right_leaf.vals_ptr(),
-                        right_len,
-                    );
+                    LeafNode::copy_kv_nonoverlapping(split_leaf, split_idx, right_leaf, 0, right_len);
                     (*split_leaf.hdr_ptr()).len = split_idx as u16;
                     (*right_leaf.hdr_ptr()).len = right_len as u16;
                     (
