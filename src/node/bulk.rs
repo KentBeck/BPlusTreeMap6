@@ -4,6 +4,7 @@
 //! lives here inside `src/node/` so `src/ops.rs` and `src/map.rs` stay `#[forbid(unsafe_code)]`.
 
 use core::borrow::Borrow;
+use core::cell::Cell;
 use core::cmp::Ordering;
 use core::ptr;
 
@@ -68,6 +69,32 @@ unsafe fn count_leaf_chain<K, V>(first: Option<LeafPtr<K, V>>) -> usize {
     total
 }
 
+/// Returns a reference to the key that will become `right_ptr[0]` after `rebalance_leaf_pair`.
+///
+/// Allows cloning the post-rebalance separator *before* mutating either leaf (panic safety).
+///
+/// # Safety
+/// `left_ptr` and `right_ptr` must be valid leaves with `left.len + right.len > leaf_cap`.
+#[inline]
+unsafe fn leaf_rebalance_sep_key<'a, K, V>(
+    left_ptr: LeafPtr<K, V>,
+    right_ptr: LeafPtr<K, V>,
+) -> &'a K {
+    // SAFETY: Caller guarantees valid leaves with `l_len + r_len > leaf_cap >= 4`.
+    unsafe {
+        let l_len = LeafNode::len(left_ptr);
+        let r_len = LeafNode::len(right_ptr);
+        let target_left = (l_len + r_len) / 2;
+        if l_len < target_left {
+            LeafNode::key_at(right_ptr, target_left - l_len)
+        } else if l_len > target_left {
+            LeafNode::key_at(left_ptr, target_left)
+        } else {
+            LeafNode::key_at(right_ptr, 0)
+        }
+    }
+}
+
 /// Evenly rebalances two adjacent leaves whose combined length exceeds `leaf_cap`,
 /// ensuring both leaves end with `>= leaf_min` and `<= leaf_cap` entries.
 ///
@@ -106,43 +133,6 @@ unsafe fn rebalance_leaf_pair<K, V>(left_ptr: LeafPtr<K, V>, right_ptr: LeafPtr<
 
         (*left_ptr.hdr_ptr()).len = target_left as u16;
         (*right_ptr.hdr_ptr()).len = target_right as u16;
-    }
-}
-
-/// Prepends all entries from `left_ptr` to the front of `right_ptr`, emptying `left_ptr`
-/// and unlinking `left_ptr` from the leaf chain. Caller deallocates `left_ptr`.
-///
-/// # Safety
-/// `left_ptr` and `right_ptr` must be distinct, exclusively accessible adjacent leaves
-/// with `left.len + right.len <= leaf_cap`.
-unsafe fn prepend_leaf_from_left<K, V>(left_ptr: LeafPtr<K, V>, right_ptr: LeafPtr<K, V>) {
-    debug_assert_ne!(left_ptr, right_ptr);
-    // SAFETY: Distinct, exclusively accessible leaves.
-    unsafe {
-        let l_len = LeafNode::len(left_ptr);
-        let r_len = LeafNode::len(right_ptr);
-        debug_assert!(l_len + r_len <= leaf_cap::<K, V>());
-
-        if l_len > 0 {
-            let rk = right_ptr.keys_ptr();
-            let rv = right_ptr.vals_ptr();
-            if r_len > 0 {
-                ptr::copy(rk, rk.add(l_len), r_len);
-                ptr::copy(rv, rv.add(l_len), r_len);
-            }
-            ptr::copy_nonoverlapping(left_ptr.keys_ptr(), rk, l_len);
-            ptr::copy_nonoverlapping(left_ptr.vals_ptr(), rv, l_len);
-            (*right_ptr.hdr_ptr()).len = (l_len + r_len) as u16;
-            (*left_ptr.hdr_ptr()).len = 0;
-        }
-
-        let before = (*left_ptr.hdr_ptr()).prev;
-        (*right_ptr.hdr_ptr()).prev = before;
-        if let Some(before_ptr) = before {
-            (*before_ptr.hdr_ptr()).next = Some(right_ptr);
-        }
-        (*left_ptr.hdr_ptr()).prev = None;
-        (*left_ptr.hdr_ptr()).next = None;
     }
 }
 
@@ -221,121 +211,189 @@ unsafe fn rebalance_branch_pair<K, V>(
     }
 }
 
-/// Prepends all keys/children from `left_ptr` + `sep` to the front of `right_ptr`, emptying
-/// `left_ptr`. Caller deallocates `left_ptr`.
-///
-/// # Safety
-/// `left_ptr` and `right_ptr` must be distinct, exclusively accessible branches of the same
-/// height with `left.len + 1 + right.len <= branch_cap`.
-unsafe fn prepend_branch_from_left<K, V>(
-    left_ptr: BranchPtr<K, V>,
-    sep: K,
-    right_ptr: BranchPtr<K, V>,
-) {
-    debug_assert_ne!(left_ptr, right_ptr);
-    // SAFETY: Distinct, exclusively accessible branches.
-    unsafe {
-        let l_len = BranchNode::len(left_ptr);
-        let r_len = BranchNode::len(right_ptr);
-        debug_assert!(l_len + 1 + r_len <= branch_cap::<K>());
-
-        let shift = l_len + 1;
-        let rk = right_ptr.keys_ptr();
-        let rc = right_ptr.children_ptr();
-        if r_len > 0 {
-            ptr::copy(rk, rk.add(shift), r_len);
-        }
-        ptr::copy(rc, rc.add(shift), r_len + 1);
-
-        if l_len > 0 {
-            ptr::copy_nonoverlapping(left_ptr.keys_ptr(), rk, l_len);
-        }
-        rk.add(l_len).write(sep);
-        ptr::copy_nonoverlapping(left_ptr.children_ptr(), rc, l_len + 1);
-
-        let new_len = l_len + 1 + r_len;
-        (*right_ptr.hdr_ptr()).len = new_len as u16;
-        (*left_ptr.hdr_ptr()).len = 0;
-
-        BranchNode::sync_children_parents(right_ptr, 0, l_len + 1);
-    }
+/// Outcome of joining two same-height subtrees (mirrors `InsertRes` in `Bulk.lean`).
+enum JoinRes<K, V> {
+    /// Merged into a single node of the same height.
+    Same(NodePtr<K, V>),
+    /// Produced two valid nodes of the same height separated by `sep`.
+    Split(NodePtr<K, V>, K, NodePtr<K, V>),
 }
 
-/// Inserts `(sep, right_node)` after `left_node` into `parent` (at `insert_idx`), splitting
-/// upward through ancestors and growing a new root if needed.
+/// Joins two same-height nodes `l` and `r` (either root may be underfull, `len >= 1`).
+///
+/// When joining leaves, `sep` is `None` iff `l.len + r.len <= leaf_cap`, and otherwise holds
+/// the pre-cloned separator (already equal to the post-rebalance `r[0]` if rebalancing occurs).
+/// Mirrors `joinSameHeight` in `verification/BPlusTree/Bulk.lean`.
 ///
 /// # Safety
-/// `storage` owns `parent` (if `Some`), `left_node`, and `right_node`.
-unsafe fn propagate_split_up<K, V>(
-    storage: &mut TreeStorage<K, V>,
-    mut parent: Option<BranchPtr<K, V>>,
-    mut insert_idx: usize,
-    mut left_node: NodePtr<K, V>,
-    mut sep: K,
-    mut right_node: NodePtr<K, V>,
-) {
-    while let Some(branch_ptr) = parent {
-        // SAFETY: `branch_ptr` is exclusively owned by `storage`.
-        unsafe {
-            if !BranchNode::is_full(branch_ptr) {
-                BranchNode::insert_at(branch_ptr, insert_idx, sep, right_node);
-                return;
+/// `l` and `r` must be distinct, uniquely owned nodes of equal height with spliced leaf chain.
+unsafe fn join_same_height<K, V>(
+    l: NodePtr<K, V>,
+    sep: Option<K>,
+    r: NodePtr<K, V>,
+    last_leaf: &mut LeafPtr<K, V>,
+) -> JoinRes<K, V> {
+    match (l, r) {
+        (NodePtr::Leaf(l), NodePtr::Leaf(r)) => {
+            // SAFETY: `l` and `r` are distinct, exclusively accessible adjacent leaves.
+            unsafe {
+                let l_len = LeafNode::len(l);
+                let r_len = LeafNode::len(r);
+                if l_len + r_len <= leaf_cap::<K, V>() {
+                    LeafNode::merge_from_right(l, r);
+                    if *last_leaf == r {
+                        *last_leaf = l;
+                    }
+                    LeafNode::dealloc(r);
+                    JoinRes::Same(NodePtr::Leaf(l))
+                } else {
+                    if l_len < leaf_min::<K, V>() || r_len < leaf_min::<K, V>() {
+                        rebalance_leaf_pair(l, r);
+                    }
+                    JoinRes::Split(
+                        NodePtr::Leaf(l),
+                        sep.expect("precomputed leaf separator"),
+                        NodePtr::Leaf(r),
+                    )
+                }
             }
-            let grandparent = BranchNode::parent(branch_ptr);
-            let gp_idx = match grandparent {
-                Some(gp) => BranchNode::index_of_child(gp, branch_ptr.to_erased()),
-                None => 0,
-            };
-            let (promoted, right_branch) =
-                BranchNode::split_and_insert(branch_ptr, insert_idx, sep, right_node);
-            parent = grandparent;
-            insert_idx = gp_idx;
-            left_node = NodePtr::Branch(branch_ptr);
-            sep = promoted;
-            right_node = NodePtr::Branch(right_branch);
         }
+        (NodePtr::Branch(l), NodePtr::Branch(r)) => {
+            let sep = sep.expect("branch join requires separator");
+            // SAFETY: `l` and `r` are distinct, exclusively accessible same-height branches.
+            unsafe {
+                let l_len = BranchNode::len(l);
+                let r_len = BranchNode::len(r);
+                if l_len + 1 + r_len <= branch_cap::<K>() {
+                    BranchNode::merge_from_right(l, r, sep);
+                    BranchNode::dealloc(r);
+                    JoinRes::Same(NodePtr::Branch(l))
+                } else if l_len < branch_min::<K>() || r_len < branch_min::<K>() {
+                    let new_sep = rebalance_branch_pair(l, sep, r);
+                    JoinRes::Split(NodePtr::Branch(l), new_sep, NodePtr::Branch(r))
+                } else {
+                    JoinRes::Split(NodePtr::Branch(l), sep, NodePtr::Branch(r))
+                }
+            }
+        }
+        _ => unreachable!("join_same_height requires equal-height nodes"),
     }
-
-    storage.height += 1;
-    // SAFETY: `left_node` and `right_node` are valid roots of the two halves.
-    let new_root =
-        unsafe { BranchNode::new_root(storage.height as u16, left_node, sep, right_node) };
-    storage.root = Some(NodePtr::Branch(new_root));
 }
 
-/// Prepends `(left_node, sep)` before `children[0]` of `parent_ptr`, splitting upward if full.
+/// Replaces `b.children[idx]` with `c_l`, inserts `(c_sep, c_r)` at `idx`, and splits `b` if full.
+/// Mirrors `branchInsertSplit` in `verification/BPlusTree/Bulk.lean`.
 ///
 /// # Safety
-/// `storage` owns `parent_ptr` and `left_node`, and `left_node` belongs strictly before
-/// `parent_ptr.children[0]`.
-unsafe fn prepend_to_parent_and_propagate<K, V>(
-    storage: &mut TreeStorage<K, V>,
-    parent_ptr: BranchPtr<K, V>,
-    left_node: NodePtr<K, V>,
-    sep: K,
-) {
-    // Swap `left_node` into `children[0]`, then insert `(sep, old_child0)` at key index 0.
-    // SAFETY: `parent_ptr` has at least 1 child (`children[0]`).
-    let old_child0 = unsafe {
-        let old = BranchNode::child_at(parent_ptr, 0);
-        parent_ptr.children_ptr().write(left_node.to_erased());
-        left_node.set_parent(Some(parent_ptr));
-        old
-    };
-    // SAFETY: `left_node` is now `children[0]`, and `old_child0` goes right after it at index 0.
+/// `b`, `c_l`, and `c_r` are exclusively owned and `idx <= b.len`.
+unsafe fn branch_insert_split<K, V>(
+    b: BranchPtr<K, V>,
+    idx: usize,
+    c_l: NodePtr<K, V>,
+    c_sep: K,
+    c_r: NodePtr<K, V>,
+) -> JoinRes<K, V> {
+    // SAFETY: Caller guarantees exclusive ownership of `b`, `c_l`, and `c_r`.
     unsafe {
-        propagate_split_up(storage, Some(parent_ptr), 0, left_node, sep, old_child0);
+        b.children_ptr().add(idx).write(c_l.to_erased());
+        c_l.set_parent(Some(b));
+        if !BranchNode::is_full(b) {
+            BranchNode::insert_at(b, idx, c_sep, c_r);
+            JoinRes::Same(NodePtr::Branch(b))
+        } else {
+            let (promoted, right_b) = BranchNode::split_and_insert(b, idx, c_sep, c_r);
+            JoinRes::Split(NodePtr::Branch(b), promoted, NodePtr::Branch(right_b))
+        }
     }
 }
 
-/// Joins two non-empty, key-disjoint B+ trees (`all keys in left < all keys in right`) in
-/// $O(\log N)$ time.
+/// Descends `diff` levels down `l`'s rightmost spine, joins with `r`, and propagates splits upward.
+/// Mirrors `joinRight` in `verification/BPlusTree/Bulk.lean`.
+///
+/// # Safety
+/// `l` has height `r_height + diff`; `l` and `r` are uniquely owned with spliced leaf chain.
+unsafe fn join_right<K, V>(
+    diff: usize,
+    l: NodePtr<K, V>,
+    sep: Option<K>,
+    r: NodePtr<K, V>,
+    last_leaf: &mut LeafPtr<K, V>,
+) -> JoinRes<K, V> {
+    if diff == 0 {
+        // SAFETY: `l` and `r` have equal height.
+        return unsafe { join_same_height(l, sep, r, last_leaf) };
+    }
+    let NodePtr::Branch(b) = l else {
+        unreachable!("expected BranchNode while descending right spine");
+    };
+    // SAFETY: `b` is uniquely owned and `last_idx <= b.len`.
+    let (last_idx, last_child) = unsafe {
+        let last_idx = BranchNode::len(b);
+        (last_idx, BranchNode::child_at(b, last_idx))
+    };
+    // SAFETY: `last_child` has height `r_height + (diff - 1)`.
+    match unsafe { join_right(diff - 1, last_child, sep, r, last_leaf) } {
+        JoinRes::Same(merged) => {
+            // SAFETY: `b` and `merged` are uniquely owned.
+            unsafe {
+                b.children_ptr().add(last_idx).write(merged.to_erased());
+                merged.set_parent(Some(b));
+            }
+            JoinRes::Same(NodePtr::Branch(b))
+        }
+        JoinRes::Split(c_l, c_sep, c_r) => {
+            // SAFETY: `b`, `c_l`, and `c_r` are uniquely owned.
+            unsafe { branch_insert_split(b, last_idx, c_l, c_sep, c_r) }
+        }
+    }
+}
+
+/// Descends `diff` levels down `r`'s leftmost spine, joins with `l`, and propagates splits upward.
+/// Mirrors `joinLeft` in `verification/BPlusTree/Bulk.lean`.
+///
+/// # Safety
+/// `r` has height `l_height + diff`; `l` and `r` are uniquely owned with spliced leaf chain.
+unsafe fn join_left<K, V>(
+    diff: usize,
+    l: NodePtr<K, V>,
+    sep: Option<K>,
+    r: NodePtr<K, V>,
+    last_leaf: &mut LeafPtr<K, V>,
+) -> JoinRes<K, V> {
+    if diff == 0 {
+        // SAFETY: `l` and `r` have equal height.
+        return unsafe { join_same_height(l, sep, r, last_leaf) };
+    }
+    let NodePtr::Branch(b) = r else {
+        unreachable!("expected BranchNode while descending left spine");
+    };
+    // SAFETY: `b` is uniquely owned and has at least 1 child.
+    let first_child = unsafe { BranchNode::child_at(b, 0) };
+    // SAFETY: `first_child` has height `l_height + (diff - 1)`.
+    match unsafe { join_left(diff - 1, l, sep, first_child, last_leaf) } {
+        JoinRes::Same(merged) => {
+            // SAFETY: `b` and `merged` are uniquely owned.
+            unsafe {
+                b.children_ptr().write(merged.to_erased());
+                merged.set_parent(Some(b));
+            }
+            JoinRes::Same(NodePtr::Branch(b))
+        }
+        JoinRes::Split(c_l, c_sep, c_r) => {
+            // SAFETY: `b`, `c_l`, and `c_r` are uniquely owned.
+            unsafe { branch_insert_split(b, 0, c_l, c_sep, c_r) }
+        }
+    }
+}
+
+/// Joins two key-disjoint B+ trees (`all keys in left < all keys in right`) in $O(\log N)$ time,
+/// optionally reusing an already-owned fence separator `owned_sep` (`left < owned_sep <= right`).
 ///
 /// Allows either input tree's root node to be underfull (`len >= 1`, possibly `< min`), as long
-/// as every non-root node in both trees satisfies `>= min`. The returned tree is guaranteed to
-/// satisfy all B+ tree invariants.
-pub(crate) fn join_trees<K: Clone, V>(
+/// as every non-root node in both trees satisfies `>= min`. Panic-safe against panicking
+/// `K::clone`: any required key clone completes before `left` or `right` is disarmed.
+fn join_trees_with_sep<K: Clone, V>(
     mut left: TreeStorage<K, V>,
+    owned_sep: Option<K>,
     mut right: TreeStorage<K, V>,
 ) -> TreeStorage<K, V> {
     let Some(left_root) = left.root else {
@@ -348,17 +406,33 @@ pub(crate) fn join_trees<K: Clone, V>(
     let l_first = left.first_leaf.expect("non-empty left first_leaf");
     let l_last = left.last_leaf.expect("non-empty left last_leaf");
     let r_first = right.first_leaf.expect("non-empty right first_leaf");
-    let r_last = right.last_leaf.expect("non-empty right last_leaf");
+    let mut last_leaf = right.last_leaf.expect("non-empty right last_leaf");
     let total_len = left.len + right.len;
     let l_height = left.height;
     let r_height = right.height;
 
-    // Clone the initial separator BEFORE disarming `left`/`right` so a panicking `K::clone`
-    // leaves both trees completely intact and leak-free.
-    // SAFETY: `r_first` is a valid non-empty leaf in `right`.
-    let sep = unsafe { LeafNode::key_at(r_first, 0).clone() };
+    // Prepare the exact separator needed BEFORE disarming `left`/`right`, so any panicking
+    // `K::clone` leaves both trees completely intact and leak-free (and leaf merges clone 0 keys).
+    let sep = if l_height == 0 || r_height == 0 {
+        // SAFETY: `l_last` and `r_first` are valid non-empty leaves in `left`/`right`.
+        unsafe {
+            let ll = LeafNode::len(l_last);
+            let rl = LeafNode::len(r_first);
+            if ll + rl <= leaf_cap::<K, V>() {
+                None
+            } else if ll < leaf_min::<K, V>() || rl < leaf_min::<K, V>() {
+                Some(leaf_rebalance_sep_key(l_last, r_first).clone())
+            } else {
+                Some(owned_sep.unwrap_or_else(|| LeafNode::key_at(r_first, 0).clone()))
+            }
+        }
+    } else {
+        // SAFETY: `r_first` is a valid non-empty leaf in `right`.
+        Some(owned_sep.unwrap_or_else(|| unsafe { LeafNode::key_at(r_first, 0).clone() }))
+    };
 
     // Disarm both source containers so `Drop` will not double-free their nodes.
+    // Every step below is infallible (zero `K::clone` calls).
     left.root = None;
     left.first_leaf = None;
     left.last_leaf = None;
@@ -378,266 +452,62 @@ pub(crate) fn join_trees<K: Clone, V>(
         (*r_first.hdr_ptr()).prev = Some(l_last);
     }
 
-    match l_height.cmp(&r_height) {
-        Ordering::Equal => {
-            if l_height == 0 {
-                let (NodePtr::Leaf(l), NodePtr::Leaf(r)) = (left_root, right_root) else {
-                    unreachable!("height 0 root must be LeafNode");
-                };
-                // SAFETY: `l` and `r` are distinct uniquely owned leaves.
-                unsafe {
-                    if LeafNode::len(l) + LeafNode::len(r) <= leaf_cap::<K, V>() {
-                        LeafNode::merge_from_right(l, r);
-                        LeafNode::dealloc(r);
-                        TreeStorage {
-                            root: Some(NodePtr::Leaf(l)),
-                            first_leaf: Some(l),
-                            last_leaf: Some(l),
-                            len: total_len,
-                            height: 0,
-                        }
-                    } else {
-                        let root_sep = if LeafNode::len(l) < leaf_min::<K, V>()
-                            || LeafNode::len(r) < leaf_min::<K, V>()
-                        {
-                            rebalance_leaf_pair(l, r);
-                            LeafNode::key_at(r, 0).clone()
-                        } else {
-                            sep
-                        };
-                        let root_b =
-                            BranchNode::new_root(1, NodePtr::Leaf(l), root_sep, NodePtr::Leaf(r));
-                        TreeStorage {
-                            root: Some(NodePtr::Branch(root_b)),
-                            first_leaf: Some(l),
-                            last_leaf: Some(r),
-                            len: total_len,
-                            height: 1,
-                        }
-                    }
-                }
-            } else {
-                let (NodePtr::Branch(l), NodePtr::Branch(r)) = (left_root, right_root) else {
-                    unreachable!("height > 0 root must be BranchNode");
-                };
-                // SAFETY: `l` and `r` are distinct uniquely owned branches of height `l_height`.
-                unsafe {
-                    if BranchNode::len(l) + 1 + BranchNode::len(r) <= branch_cap::<K>() {
-                        BranchNode::merge_from_right(l, r, sep);
-                        BranchNode::dealloc(r);
-                        TreeStorage {
-                            root: Some(NodePtr::Branch(l)),
-                            first_leaf: Some(l_first),
-                            last_leaf: Some(r_last),
-                            len: total_len,
-                            height: l_height,
-                        }
-                    } else {
-                        let root_sep = if BranchNode::len(l) < branch_min::<K>()
-                            || BranchNode::len(r) < branch_min::<K>()
-                        {
-                            rebalance_branch_pair(l, sep, r)
-                        } else {
-                            sep
-                        };
-                        let root_b = BranchNode::new_root(
-                            (l_height + 1) as u16,
-                            NodePtr::Branch(l),
-                            root_sep,
-                            NodePtr::Branch(r),
-                        );
-                        TreeStorage {
-                            root: Some(NodePtr::Branch(root_b)),
-                            first_leaf: Some(l_first),
-                            last_leaf: Some(r_last),
-                            len: total_len,
-                            height: l_height + 1,
-                        }
-                    }
-                }
+    let (max_h, res) = match l_height.cmp(&r_height) {
+        Ordering::Equal => (
+            l_height,
+            // SAFETY: `left_root` and `right_root` are uniquely owned same-height roots.
+            unsafe { join_same_height(left_root, sep, right_root, &mut last_leaf) },
+        ),
+        Ordering::Greater => (
+            l_height,
+            // SAFETY: `left_root` has height `r_height + (l_height - r_height)`.
+            unsafe { join_right(l_height - r_height, left_root, sep, right_root, &mut last_leaf) },
+        ),
+        Ordering::Less => (
+            r_height,
+            // SAFETY: `right_root` has height `l_height + (r_height - l_height)`.
+            unsafe { join_left(r_height - l_height, left_root, sep, right_root, &mut last_leaf) },
+        ),
+    };
+
+    match res {
+        JoinRes::Same(root) => {
+            // SAFETY: `root` is the unique root of the joined tree.
+            unsafe { root.set_parent(None) };
+            TreeStorage {
+                root: Some(root),
+                first_leaf: Some(l_first),
+                last_leaf: Some(last_leaf),
+                len: total_len,
+                height: max_h,
             }
         }
-        Ordering::Greater => {
-            // `left` is taller: descend down `left`'s rightmost spine to height `r_height`.
-            let mut result = TreeStorage {
-                root: Some(left_root),
+        JoinRes::Split(c_l, c_sep, c_r) => {
+            let new_h = max_h + 1;
+            // SAFETY: `c_l` and `c_r` are valid height-`max_h` roots separated by `c_sep`.
+            let new_root = unsafe { BranchNode::new_root(new_h as u16, c_l, c_sep, c_r) };
+            TreeStorage {
+                root: Some(NodePtr::Branch(new_root)),
                 first_leaf: Some(l_first),
-                last_leaf: Some(r_last),
+                last_leaf: Some(last_leaf),
                 len: total_len,
-                height: l_height,
-            };
-
-            let mut curr = left_root;
-            let mut curr_h = l_height;
-            while curr_h > r_height {
-                let NodePtr::Branch(b) = curr else {
-                    unreachable!("expected BranchNode while descending spine");
-                };
-                // SAFETY: `b` is valid in `result`.
-                curr = unsafe { BranchNode::child_at(b, BranchNode::len(b)) };
-                curr_h -= 1;
+                height: new_h,
             }
-
-            if r_height == 0 {
-                let (NodePtr::Leaf(target), NodePtr::Leaf(r)) = (curr, right_root) else {
-                    unreachable!("height 0 nodes must be LeafNodes");
-                };
-                // SAFETY: `target` is a non-root leaf of `result`, `r` is uniquely owned.
-                unsafe {
-                    let parent_ptr = LeafNode::parent(target).expect("non-root target leaf");
-                    let parent_len = BranchNode::len(parent_ptr);
-                    if LeafNode::len(r) < leaf_min::<K, V>() {
-                        if LeafNode::len(target) + LeafNode::len(r) <= leaf_cap::<K, V>() {
-                            LeafNode::merge_from_right(target, r);
-                            LeafNode::dealloc(r);
-                            result.last_leaf = Some(target);
-                        } else {
-                            rebalance_leaf_pair(target, r);
-                            let new_sep = LeafNode::key_at(r, 0).clone();
-                            propagate_split_up(
-                                &mut result,
-                                Some(parent_ptr),
-                                parent_len,
-                                NodePtr::Leaf(target),
-                                new_sep,
-                                NodePtr::Leaf(r),
-                            );
-                        }
-                    } else {
-                        propagate_split_up(
-                            &mut result,
-                            Some(parent_ptr),
-                            parent_len,
-                            NodePtr::Leaf(target),
-                            sep,
-                            NodePtr::Leaf(r),
-                        );
-                    }
-                }
-            } else {
-                let (NodePtr::Branch(target), NodePtr::Branch(r)) = (curr, right_root) else {
-                    unreachable!("height > 0 nodes must be BranchNodes");
-                };
-                // SAFETY: `target` is a non-root branch of `result`, `r` is uniquely owned.
-                unsafe {
-                    let parent_ptr = BranchNode::parent(target).expect("non-root target branch");
-                    let parent_len = BranchNode::len(parent_ptr);
-                    if BranchNode::len(r) < branch_min::<K>() {
-                        if BranchNode::len(target) + 1 + BranchNode::len(r) <= branch_cap::<K>() {
-                            BranchNode::merge_from_right(target, r, sep);
-                            BranchNode::dealloc(r);
-                        } else {
-                            let new_sep = rebalance_branch_pair(target, sep, r);
-                            propagate_split_up(
-                                &mut result,
-                                Some(parent_ptr),
-                                parent_len,
-                                NodePtr::Branch(target),
-                                new_sep,
-                                NodePtr::Branch(r),
-                            );
-                        }
-                    } else {
-                        propagate_split_up(
-                            &mut result,
-                            Some(parent_ptr),
-                            parent_len,
-                            NodePtr::Branch(target),
-                            sep,
-                            NodePtr::Branch(r),
-                        );
-                    }
-                }
-            }
-
-            result
-        }
-        Ordering::Less => {
-            // `right` is taller: descend down `right`'s leftmost spine to height `l_height`.
-            let mut result = TreeStorage {
-                root: Some(right_root),
-                first_leaf: Some(l_first),
-                last_leaf: Some(r_last),
-                len: total_len,
-                height: r_height,
-            };
-
-            let mut curr = right_root;
-            let mut curr_h = r_height;
-            while curr_h > l_height {
-                let NodePtr::Branch(b) = curr else {
-                    unreachable!("expected BranchNode while descending spine");
-                };
-                // SAFETY: `b` is valid in `result`.
-                curr = unsafe { BranchNode::child_at(b, 0) };
-                curr_h -= 1;
-            }
-
-            if l_height == 0 {
-                let (NodePtr::Leaf(l), NodePtr::Leaf(target)) = (left_root, curr) else {
-                    unreachable!("height 0 nodes must be LeafNodes");
-                };
-                // SAFETY: `target` is a non-root leaf of `result`, `l` is uniquely owned.
-                unsafe {
-                    let parent_ptr = LeafNode::parent(target).expect("non-root target leaf");
-                    if LeafNode::len(l) < leaf_min::<K, V>() {
-                        if LeafNode::len(l) + LeafNode::len(target) <= leaf_cap::<K, V>() {
-                            prepend_leaf_from_left(l, target);
-                            LeafNode::dealloc(l);
-                            result.first_leaf = Some(target);
-                        } else {
-                            rebalance_leaf_pair(l, target);
-                            let new_sep = LeafNode::key_at(target, 0).clone();
-                            prepend_to_parent_and_propagate(
-                                &mut result,
-                                parent_ptr,
-                                NodePtr::Leaf(l),
-                                new_sep,
-                            );
-                        }
-                    } else {
-                        prepend_to_parent_and_propagate(
-                            &mut result,
-                            parent_ptr,
-                            NodePtr::Leaf(l),
-                            sep,
-                        );
-                    }
-                }
-            } else {
-                let (NodePtr::Branch(l), NodePtr::Branch(target)) = (left_root, curr) else {
-                    unreachable!("height > 0 nodes must be BranchNodes");
-                };
-                // SAFETY: `target` is a non-root branch of `result`, `l` is uniquely owned.
-                unsafe {
-                    let parent_ptr = BranchNode::parent(target).expect("non-root target branch");
-                    if BranchNode::len(l) < branch_min::<K>() {
-                        if BranchNode::len(l) + 1 + BranchNode::len(target) <= branch_cap::<K>() {
-                            prepend_branch_from_left(l, sep, target);
-                            BranchNode::dealloc(l);
-                        } else {
-                            let new_sep = rebalance_branch_pair(l, sep, target);
-                            prepend_to_parent_and_propagate(
-                                &mut result,
-                                parent_ptr,
-                                NodePtr::Branch(l),
-                                new_sep,
-                            );
-                        }
-                    } else {
-                        prepend_to_parent_and_propagate(
-                            &mut result,
-                            parent_ptr,
-                            NodePtr::Branch(l),
-                            sep,
-                        );
-                    }
-                }
-            }
-
-            result
         }
     }
+}
+
+/// Joins two non-empty, key-disjoint B+ trees (`all keys in left < all keys in right`) in
+/// $O(\log N)$ time.
+///
+/// Allows either input tree's root node to be underfull (`len >= 1`, possibly `< min`), as long
+/// as every non-root node in both trees satisfies `>= min`. The returned tree is guaranteed to
+/// satisfy all B+ tree invariants.
+pub(crate) fn join_trees<K: Clone, V>(
+    left: TreeStorage<K, V>,
+    right: TreeStorage<K, V>,
+) -> TreeStorage<K, V> {
+    join_trees_with_sep(left, None, right)
 }
 
 /// Wraps a detached subtree (`root` at `height`) into a `TreeStorage` with detached leaf edges.
@@ -699,6 +569,142 @@ unsafe fn build_branch_piece<K, V>(
     }
 }
 
+/// Recursively splits `node` (at `height`) at `key` into `(keys < key, keys >= key)`.
+///
+/// Mirrors `Node.splitOff` in `verification/BPlusTree/Bulk.lean`. All `Ord::cmp` comparisons run
+/// read-only on the way down before `disarmed` flips to `true` at the split leaf; if a later
+/// `K::clone` panics on the way up, `SplitBranchGuard` frees every unprocessed sibling subtree
+/// cleanly without leaks or double drops.
+///
+/// # Safety
+/// `node` is the unique root of a valid height-`height` subtree owned by the caller's `TreeStorage`.
+unsafe fn split_off_node<K, Q, V>(
+    node: NodePtr<K, V>,
+    height: usize,
+    key: &Q,
+    disarmed: &Cell<bool>,
+) -> (TreeStorage<K, V>, TreeStorage<K, V>)
+where
+    K: Borrow<Q> + Ord + Clone,
+    Q: Ord + ?Sized,
+{
+    match node {
+        NodePtr::Leaf(split_leaf) => {
+            // SAFETY: `split_leaf` is valid and readable; no nodes have been mutated yet.
+            let split_idx = unsafe {
+                match search_leaf_keys(LeafNode::keys(split_leaf), key) {
+                    Ok(i) | Err(i) => i,
+                }
+            };
+            // All `Ord::cmp` comparisons succeeded; commit to mutating and disarm outer storage.
+            disarmed.set(true);
+
+            // SAFETY: `split_leaf` is uniquely owned now.
+            unsafe {
+                let leaf_len = LeafNode::len(split_leaf);
+                if split_idx == 0 {
+                    (
+                        TreeStorage::new(),
+                        wrap_piece(NodePtr::Leaf(split_leaf), 0),
+                    )
+                } else if split_idx == leaf_len {
+                    (
+                        wrap_piece(NodePtr::Leaf(split_leaf), 0),
+                        TreeStorage::new(),
+                    )
+                } else {
+                    let right_leaf = LeafNode::alloc::<K, V>();
+                    let right_len = leaf_len - split_idx;
+                    ptr::copy_nonoverlapping(
+                        split_leaf.keys_ptr().add(split_idx),
+                        right_leaf.keys_ptr(),
+                        right_len,
+                    );
+                    ptr::copy_nonoverlapping(
+                        split_leaf.vals_ptr().add(split_idx),
+                        right_leaf.vals_ptr(),
+                        right_len,
+                    );
+                    (*split_leaf.hdr_ptr()).len = split_idx as u16;
+                    (*right_leaf.hdr_ptr()).len = right_len as u16;
+                    (
+                        wrap_piece(NodePtr::Leaf(split_leaf), 0),
+                        wrap_piece(NodePtr::Leaf(right_leaf), 0),
+                    )
+                }
+            }
+        }
+        NodePtr::Branch(b) => {
+            // SAFETY: `b` is valid for shared reads; no mutations happen until the leaf returns.
+            let (child_idx, child) = unsafe {
+                let idx = search_branch_child(BranchNode::keys(b), key);
+                (idx, BranchNode::child_at(b, idx))
+            };
+
+            struct SplitBranchGuard<'a, K, V> {
+                disarmed: &'a Cell<bool>,
+                branch: Option<BranchPtr<K, V>>,
+                skip_child: usize,
+            }
+            impl<K, V> Drop for SplitBranchGuard<'_, K, V> {
+                fn drop(&mut self) {
+                    if !self.disarmed.get() {
+                        return;
+                    }
+                    if let Some(b_ptr) = self.branch.take() {
+                        // SAFETY: `storage` is disarmed and `skip_child` was already consumed
+                        // below; drop every remaining sibling subtree and free `b_ptr`.
+                        unsafe {
+                            let len = BranchNode::len(b_ptr);
+                            for i in 0..=len {
+                                if i != self.skip_child {
+                                    BranchNode::child_at(b_ptr, i).drop_subtree();
+                                }
+                            }
+                            BranchNode::dealloc(b_ptr);
+                        }
+                    }
+                }
+            }
+
+            let mut guard = SplitBranchGuard {
+                disarmed,
+                branch: Some(b),
+                skip_child: child_idx,
+            };
+
+            // SAFETY: `child` has height `height - 1`.
+            let (left_acc, right_acc) = unsafe { split_off_node(child, height - 1, key, disarmed) };
+
+            // Disarm guard and immediately transfer all pieces + owned separators out of `b`.
+            guard.branch = None;
+            // SAFETY: `b` is uniquely owned and `child_idx` was consumed by recursion.
+            let (left_piece, left_sep, right_sep, right_piece) = unsafe {
+                let b_len = BranchNode::len(b);
+                let left_piece = if child_idx > 0 {
+                    build_branch_piece(b, height, 0, child_idx - 1)
+                } else {
+                    TreeStorage::new()
+                };
+                let right_piece = if child_idx < b_len {
+                    build_branch_piece(b, height, child_idx + 1, b_len)
+                } else {
+                    TreeStorage::new()
+                };
+                let left_sep = (child_idx > 0).then(|| b.keys_ptr().add(child_idx - 1).read());
+                let right_sep = (child_idx < b_len).then(|| b.keys_ptr().add(child_idx).read());
+                (*b.hdr_ptr()).len = 0;
+                BranchNode::dealloc(b);
+                (left_piece, left_sep, right_sep, right_piece)
+            };
+
+            let left_res = join_trees_with_sep(left_piece, left_sep, left_acc);
+            let right_res = join_trees_with_sep(right_acc, right_sep, right_piece);
+            (left_res, right_res)
+        }
+    }
+}
+
 /// Splits `storage` at `key` in $O(\log N)$ structural work (+ leaf-chain count for `len`),
 /// leaving all keys `< key` in `storage` and returning a new `TreeStorage` with all keys `>= key`.
 pub(crate) fn split_off_storage<K, Q, V>(
@@ -727,117 +733,36 @@ where
         }
     }
 
-    // Descend from `root` to the split leaf, recording `(branch_ptr, child_idx)` along the spine.
-    // Max height <= 48 (stack-allocated, zero heap allocation).
-    const MAX_H: usize = 48;
-    let mut spine: [(BranchPtr<K, V>, usize); MAX_H] = [(BranchPtr::from_erased(root.to_erased()), 0); MAX_H];
-    let mut spine_len = 0usize;
-
-    let mut curr = root;
-    let split_leaf = loop {
-        match curr {
-            NodePtr::Leaf(l) => break l,
-            NodePtr::Branch(b) => {
-                // SAFETY: `b` is valid in `storage`.
-                let (child_idx, next) = unsafe {
-                    let idx = search_branch_child(BranchNode::keys(b), key);
-                    (idx, BranchNode::child_at(b, idx))
-                };
-                spine[spine_len] = (b, child_idx);
-                spine_len += 1;
-                curr = next;
-            }
-        }
-    };
-
-    // Compute the split slot inside `split_leaf` BEFORE disarming `storage` (so any panicking
-    // `Ord::cmp` leaves `storage` 100% untouched!).
-    // SAFETY: `split_leaf` is valid in `storage`.
-    let split_idx = unsafe {
-        match search_leaf_keys(LeafNode::keys(split_leaf), key) {
-            Ok(i) | Err(i) => i,
-        }
-    };
-
     let total_len = storage.len;
+    let height = storage.height;
+    let disarmed = Cell::new(false);
 
-    // Disarm `storage` while we restructure the spine pieces.
-    storage.root = None;
-    storage.first_leaf = None;
-    storage.last_leaf = None;
-    storage.len = 0;
-    storage.height = 0;
-
-    // Split `split_leaf` into `(left_acc, right_acc)`.
-    // SAFETY: `split_leaf` is uniquely owned now.
-    let (mut left_acc, mut right_acc) = unsafe {
-        let leaf_len = LeafNode::len(split_leaf);
-        if split_idx == 0 {
-            (
-                TreeStorage::new(),
-                wrap_piece(NodePtr::Leaf(split_leaf), 0),
-            )
-        } else if split_idx == leaf_len {
-            (
-                wrap_piece(NodePtr::Leaf(split_leaf), 0),
-                TreeStorage::new(),
-            )
-        } else {
-            let right_leaf = LeafNode::alloc::<K, V>();
-            let right_len = leaf_len - split_idx;
-            ptr::copy_nonoverlapping(
-                split_leaf.keys_ptr().add(split_idx),
-                right_leaf.keys_ptr(),
-                right_len,
-            );
-            ptr::copy_nonoverlapping(
-                split_leaf.vals_ptr().add(split_idx),
-                right_leaf.vals_ptr(),
-                right_len,
-            );
-            (*split_leaf.hdr_ptr()).len = split_idx as u16;
-            (*right_leaf.hdr_ptr()).len = right_len as u16;
-            (
-                wrap_piece(NodePtr::Leaf(split_leaf), 0),
-                wrap_piece(NodePtr::Leaf(right_leaf), 0),
-            )
-        }
-    };
-
-    // Walk back up the recorded spine bottom-up, joining left/right sibling pieces in O(log N).
-    for level in (0..spine_len).rev() {
-        let (branch_ptr, child_idx) = spine[level];
-        // SAFETY: `branch_ptr` is uniquely owned here.
-        unsafe {
-            let b_len = BranchNode::len(branch_ptr);
-            let b_height = BranchNode::height(branch_ptr);
-
-            let left_piece = if child_idx > 0 {
-                build_branch_piece(branch_ptr, b_height, 0, child_idx - 1)
-            } else {
-                TreeStorage::new()
-            };
-            let right_piece = if child_idx < b_len {
-                build_branch_piece(branch_ptr, b_height, child_idx + 1, b_len)
-            } else {
-                TreeStorage::new()
-            };
-
-            // Drop the 1 or 2 separator keys adjacent to `child_idx` that were not moved.
-            if child_idx > 0 {
-                ptr::drop_in_place(branch_ptr.keys_ptr().add(child_idx - 1));
+    struct StorageDisarmGuard<'a, K, V> {
+        storage: &'a mut TreeStorage<K, V>,
+        disarmed: &'a Cell<bool>,
+    }
+    impl<K, V> Drop for StorageDisarmGuard<'_, K, V> {
+        fn drop(&mut self) {
+            if self.disarmed.get() {
+                self.storage.root = None;
+                self.storage.first_leaf = None;
+                self.storage.last_leaf = None;
+                self.storage.len = 0;
+                self.storage.height = 0;
             }
-            if child_idx < b_len {
-                ptr::drop_in_place(branch_ptr.keys_ptr().add(child_idx));
-            }
-            // All remaining keys were moved into `left_piece`/`right_piece`; free the shell.
-            (*branch_ptr.hdr_ptr()).len = 0;
-            BranchNode::dealloc(branch_ptr);
-
-            left_acc = join_trees(left_piece, left_acc);
-            right_acc = join_trees(right_acc, right_piece);
         }
     }
+
+    let (mut left_acc, mut right_acc) = {
+        let guard = StorageDisarmGuard {
+            storage,
+            disarmed: &disarmed,
+        };
+        // SAFETY: `root` is the unique root of `storage` at `height`.
+        let res = unsafe { split_off_node(root, height, key, guard.disarmed) };
+        drop(guard);
+        res
+    };
 
     // Count exact element count in `right_acc` via its leaf chain (~2k hops for 50k items)
     // and derive `left_acc.len = total_len - right_len`.
@@ -1005,10 +930,9 @@ impl<K, V> BulkBuilder<K, V> {
                 let prev_leaf = LeafNode::prev(last_leaf).expect("non-root leaf has prev");
                 let parent_ptr = LeafNode::parent(last_leaf).expect("non-root leaf has parent");
                 let parent_len = BranchNode::len(parent_ptr);
-                // `prev_leaf` has `leaf_cap` entries and `last_leaf` has `>= 1`, so combined
-                // total `> leaf_cap`. Rebalance evenly so both have `>= leaf_min`.
+                // Clone the new separator FIRST for panic safety, then rebalance evenly.
+                let new_sep = leaf_rebalance_sep_key(prev_leaf, last_leaf).clone();
                 rebalance_leaf_pair(prev_leaf, last_leaf);
-                let new_sep = LeafNode::key_at(last_leaf, 0).clone();
                 BranchNode::replace_key(parent_ptr, parent_len - 1, new_sep);
             }
         }

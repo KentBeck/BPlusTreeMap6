@@ -208,6 +208,40 @@ fn panic_safety_clone_and_drop() {
         }));
         assert!(res.is_err(), "expected panic during tree clone");
         bomb.set(usize::MAX);
+
+        // 2b. Panic during `K::clone` inside `split_off` and disjoint `append` (`join_trees`)
+        // must never leak or double-drop any nodes or keys.
+        let mut split_map = map.clone();
+        let split_key = DropTracker::new(1, &live);
+        bomb.set(0);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _ = split_map.split_off(&split_key);
+        }));
+        bomb.set(usize::MAX);
+        split_map.check_invariants();
+        drop(split_map);
+
+        let mut left_j = BPlusTreeMap::new();
+        let mut right_j = BPlusTreeMap::new();
+        for i in 0..20 {
+            left_j.insert(
+                DropTracker::with_clone_bomb(i, &live, &bomb),
+                DropTracker::new(i, &live),
+            );
+        }
+        for i in 20..40 {
+            right_j.insert(
+                DropTracker::with_clone_bomb(i, &live, &bomb),
+                DropTracker::new(i, &live),
+            );
+        }
+        bomb.set(0);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            left_j.append(&mut right_j);
+        }));
+        bomb.set(usize::MAX);
+        left_j.check_invariants();
+        right_j.check_invariants();
     }
     assert_eq!(live.get(), 0, "leaked {} trackers after clone panics", live.get());
 
