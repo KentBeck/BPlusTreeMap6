@@ -8,7 +8,7 @@ use core::ops::{Bound, RangeBounds};
 
 use crate::map::BPlusTreeMap;
 use crate::node::{BulkBuilder, LeafMut, join_trees, split_off_storage};
-use crate::range::{resolve_range_endpoints, validate_range_bounds};
+use crate::range::{resolve_start_bound, validate_range_bounds};
 use crate::remove::remove_from_leaf;
 
 /// An iterator produced by calling [`BPlusTreeMap::extract_if`].
@@ -105,7 +105,7 @@ impl<K, V> BPlusTreeMap<K, V> {
 
         let curr = self
             .storage
-            .leaf_mut_with(|s| resolve_range_endpoints(s, &range).map(|(fl, fi, _, _)| (fl, fi)));
+            .leaf_mut_with(|s| resolve_start_bound(s, range.start_bound()));
 
         ExtractIf {
             curr,

@@ -102,13 +102,7 @@ fn rebalance_leaf<'a, K: Clone, V>(
     }
 
     // 3. Neither sibling can spare an entry; merge and rebalance the parent `BranchNode`.
-    let parent_underflow = if underflow.left_sibling_len().is_some() {
-        underflow.merge_with_left()
-    } else {
-        underflow.merge_with_right()
-    };
-
-    rebalance_branch(parent_underflow)
+    rebalance_branch(underflow.merge_with_sibling())
 }
 
 /// Rebalances an underflowing `BranchNode` upward, collapsing the root if it becomes empty.

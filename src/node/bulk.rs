@@ -9,6 +9,7 @@ use core::cmp::Ordering;
 use core::ptr;
 
 use super::TreeStorage;
+use super::handles::MAX_PATH_DEPTH;
 use super::raw::{
     BranchNode, BranchPtr, LeafNode, LeafPtr, NodePtr, branch_cap, branch_min, leaf_cap, leaf_min,
 };
@@ -779,12 +780,12 @@ where
 ///
 /// Packs entries directly into `LeafNode`s at 100% fill without binary searches or shifts,
 /// maintaining a valid `TreeStorage` on the right spine at every step (so early panic drops
-/// everything cleanly without leaks). On `finish()`, rebalances the final leaf/branches if
+/// everything cleanly without leaks). On `finish()`, rebalances the final `LeafNode` if
 /// underfull so every B+ tree invariant holds.
 pub(crate) struct BulkBuilder<K, V> {
     storage: TreeStorage<K, V>,
     /// Cached rightmost `BranchNode` at each height `1..=height` for O(1) appends.
-    right_spine: [Option<BranchPtr<K, V>>; 48],
+    right_spine: [Option<BranchPtr<K, V>>; MAX_PATH_DEPTH],
 }
 
 impl<K, V> BulkBuilder<K, V> {
@@ -792,7 +793,7 @@ impl<K, V> BulkBuilder<K, V> {
     pub(crate) const fn new() -> Self {
         Self {
             storage: TreeStorage::new(),
-            right_spine: [None; 48],
+            right_spine: [None; MAX_PATH_DEPTH],
         }
     }
 
@@ -891,11 +892,8 @@ impl<K, V> BulkBuilder<K, V> {
                             return;
                         }
 
-                        // `branch_ptr` is full: promote `sep` upward and start a new rightmost
-                        // `BranchNode` at `level` holding `right_node` as its sole child[0]
-                        // (will be filled by subsequent appends, or rebalanced in `finish()`).
-                        // Wait: to keep every intermediate node valid (>= 1 key) even on panic,
-                        // split `branch_ptr` cleanly with `BranchNode::split_and_insert`!
+                        // `branch_ptr` is full: split evenly with `BranchNode::split_and_insert`
+                        // so every `BranchNode` keeps `>= branch_min` keys at every step.
                         let (promoted, right_branch) =
                             BranchNode::split_and_insert(branch_ptr, len, sep, right_node);
                         self.right_spine[level] = Some(right_branch);

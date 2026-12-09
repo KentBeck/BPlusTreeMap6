@@ -14,7 +14,7 @@ use super::raw::{
 pub(crate) struct NodeId(usize);
 
 /// Maximum B+ tree height tracked inline on the stack (even at min fan-out 3, 3^48 > 2^76).
-const MAX_PATH_DEPTH: usize = 48;
+pub(super) const MAX_PATH_DEPTH: usize = 48;
 
 /// Stack-allocated record of child indices taken while descending from the root to a leaf.
 ///
@@ -638,59 +638,49 @@ impl<'a, K, V> UnderflowLeaf<'a, K, V> {
         }
     }
 
-    /// Merges this leaf into its left sibling, deallocates this leaf, and returns a
-    /// `BranchUnderflow` handle for its parent `BranchNode`.
-    pub(crate) fn merge_with_left(self) -> BranchUnderflow<'a, K, V> {
-        // SAFETY: Exclusive access to `parent_ptr`, `left_leaf`, and `leaf_ptr`.
+    /// Merges this leaf with its left sibling (or right sibling if leftmost), deallocates
+    /// the emptied leaf, and returns a `BranchUnderflow` handle for its parent `BranchNode`.
+    pub(crate) fn merge_with_sibling(self) -> BranchUnderflow<'a, K, V> {
+        // SAFETY: Exclusive access to `parent_ptr`, `leaf_ptr`, and the chosen sibling leaf.
         let saved_next = unsafe {
-            let left_leaf = match BranchNode::child_at(self.parent_ptr, self.child_idx - 1) {
-                NodePtr::Leaf(p) => p,
-                NodePtr::Branch(_) => unreachable!("leaf parent must have leaf children"),
-            };
-            let old_left_len = LeafNode::len(left_leaf);
-            LeafNode::merge_from_right(left_leaf, self.leaf_ptr);
-            if self.storage.last_leaf == Some(self.leaf_ptr) {
-                self.storage.last_leaf = Some(left_leaf);
-            }
-            let (_old_sep, _removed) =
-                BranchNode::remove_key_and_right_child(self.parent_ptr, self.child_idx - 1);
-            LeafNode::dealloc(self.leaf_ptr);
+            if self.child_idx > 0 {
+                let left_leaf = match BranchNode::child_at(self.parent_ptr, self.child_idx - 1) {
+                    NodePtr::Leaf(p) => p,
+                    NodePtr::Branch(_) => unreachable!("leaf parent must have leaf children"),
+                };
+                let old_left_len = LeafNode::len(left_leaf);
+                LeafNode::merge_from_right(left_leaf, self.leaf_ptr);
+                if self.storage.last_leaf == Some(self.leaf_ptr) {
+                    self.storage.last_leaf = Some(left_leaf);
+                }
+                let (_old_sep, _removed) =
+                    BranchNode::remove_key_and_right_child(self.parent_ptr, self.child_idx - 1);
+                LeafNode::dealloc(self.leaf_ptr);
 
-            let new_idx = old_left_len + self.removed_idx;
-            let new_left_len = LeafNode::len(left_leaf);
-            if new_idx < new_left_len {
-                Some((left_leaf, new_idx))
+                let new_idx = old_left_len + self.removed_idx;
+                let new_left_len = LeafNode::len(left_leaf);
+                if new_idx < new_left_len {
+                    Some((left_leaf, new_idx))
+                } else {
+                    LeafNode::next(left_leaf).map(|n| (n, 0))
+                }
             } else {
-                LeafNode::next(left_leaf).map(|n| (n, 0))
+                let right_leaf = match BranchNode::child_at(self.parent_ptr, 1) {
+                    NodePtr::Leaf(p) => p,
+                    NodePtr::Branch(_) => unreachable!("leaf parent must have leaf children"),
+                };
+                LeafNode::merge_from_right(self.leaf_ptr, right_leaf);
+                if self.storage.last_leaf == Some(right_leaf) {
+                    self.storage.last_leaf = Some(self.leaf_ptr);
+                }
+                let (_old_sep, _removed) =
+                    BranchNode::remove_key_and_right_child(self.parent_ptr, 0);
+                LeafNode::dealloc(right_leaf);
+                Some((self.leaf_ptr, self.removed_idx))
             }
         };
 
         BranchUnderflow::new(self.storage, self.parent_ptr, saved_next, self.path)
-    }
-
-    /// Merges the right sibling into this leaf, deallocates the right sibling, and returns a
-    /// `BranchUnderflow` handle for its parent `BranchNode`.
-    pub(crate) fn merge_with_right(self) -> BranchUnderflow<'a, K, V> {
-        // SAFETY: Exclusive access to `parent_ptr`, `leaf_ptr`, and `right_leaf`.
-        unsafe {
-            let right_leaf = match BranchNode::child_at(self.parent_ptr, 1) {
-                NodePtr::Leaf(p) => p,
-                NodePtr::Branch(_) => unreachable!("leaf parent must have leaf children"),
-            };
-            LeafNode::merge_from_right(self.leaf_ptr, right_leaf);
-            if self.storage.last_leaf == Some(right_leaf) {
-                self.storage.last_leaf = Some(self.leaf_ptr);
-            }
-            let (_old_sep, _removed) = BranchNode::remove_key_and_right_child(self.parent_ptr, 0);
-            LeafNode::dealloc(right_leaf);
-        }
-
-        BranchUnderflow::new(
-            self.storage,
-            self.parent_ptr,
-            Some((self.leaf_ptr, self.removed_idx)),
-            self.path,
-        )
     }
 }
 

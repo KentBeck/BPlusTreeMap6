@@ -67,7 +67,7 @@ where
     }
 }
 
-fn resolve_start_bound<'a, K, V, T>(
+pub(crate) fn resolve_start_bound<'a, K, V, T>(
     storage: &'a TreeStorage<K, V>,
     bound: Bound<&T>,
 ) -> Option<(LeafRef<'a, K, V>, usize)>
@@ -75,31 +75,20 @@ where
     T: Ord + ?Sized,
     K: Borrow<T> + Ord,
 {
-    match bound {
-        Bound::Unbounded => Some((storage.first_leaf()?, 0)),
-        Bound::Included(k) => {
-            let (leaf, res) = search_leaf_in(storage, k)?;
-            let idx = match res {
-                Ok(i) | Err(i) => i,
-            };
-            if idx < leaf.len() {
-                Some((leaf, idx))
-            } else {
-                leaf.next().map(|next| (next, 0))
-            }
-        }
-        Bound::Excluded(k) => {
-            let (leaf, res) = search_leaf_in(storage, k)?;
-            let idx = match res {
-                Ok(i) => i + 1,
-                Err(i) => i,
-            };
-            if idx < leaf.len() {
-                Some((leaf, idx))
-            } else {
-                leaf.next().map(|next| (next, 0))
-            }
-        }
+    let (k, exclusive) = match bound {
+        Bound::Unbounded => return Some((storage.first_leaf()?, 0)),
+        Bound::Included(k) => (k, false),
+        Bound::Excluded(k) => (k, true),
+    };
+    let (leaf, res) = search_leaf_in(storage, k)?;
+    let idx = match res {
+        Ok(i) => i + usize::from(exclusive),
+        Err(i) => i,
+    };
+    if idx < leaf.len() {
+        Some((leaf, idx))
+    } else {
+        leaf.next().map(|next| (next, 0))
     }
 }
 
@@ -111,36 +100,24 @@ where
     T: Ord + ?Sized,
     K: Borrow<T> + Ord,
 {
-    match bound {
+    let (k, inclusive) = match bound {
         Bound::Unbounded => {
             let last = storage.last_leaf()?;
-            Some((last, last.len()))
+            return Some((last, last.len()));
         }
-        Bound::Included(k) => {
-            let (leaf, res) = search_leaf_in(storage, k)?;
-            let end_idx = match res {
-                Ok(i) => i + 1,
-                Err(i) => i,
-            };
-            if end_idx > 0 {
-                Some((leaf, end_idx))
-            } else {
-                let prev = leaf.prev()?;
-                Some((prev, prev.len()))
-            }
-        }
-        Bound::Excluded(k) => {
-            let (leaf, res) = search_leaf_in(storage, k)?;
-            let end_idx = match res {
-                Ok(i) | Err(i) => i,
-            };
-            if end_idx > 0 {
-                Some((leaf, end_idx))
-            } else {
-                let prev = leaf.prev()?;
-                Some((prev, prev.len()))
-            }
-        }
+        Bound::Included(k) => (k, true),
+        Bound::Excluded(k) => (k, false),
+    };
+    let (leaf, res) = search_leaf_in(storage, k)?;
+    let end_idx = match res {
+        Ok(i) => i + usize::from(inclusive),
+        Err(i) => i,
+    };
+    if end_idx > 0 {
+        Some((leaf, end_idx))
+    } else {
+        let prev = leaf.prev()?;
+        Some((prev, prev.len()))
     }
 }
 
