@@ -106,3 +106,26 @@ fn differential_fuzz_insert_remove_pop() {
     }
     assert!(map.is_empty());
 }
+
+#[cfg(feature = "delete_profile")]
+#[test]
+fn delete_profile_records_rebalance_activity() {
+    let mut map = BPlusTreeMap::new();
+    let n: i32 = if cfg!(miri) { 40 } else { 400 };
+    for i in 0..n {
+        map.insert(i, i);
+    }
+    assert_eq!(map.delete_profile(), bplustreemap::DeleteProfile::default());
+
+    for i in 0..n {
+        assert_eq!(map.remove(&i), Some(i));
+    }
+    let prof = map.delete_profile();
+    assert!(prof.leaf_rebalance_checks > 0);
+    assert!(prof.leaf_merges > 0);
+    assert!(prof.branch_rebalance_checks > 0);
+    assert!(prof.root_collapses > 0);
+
+    map.reset_delete_profile();
+    assert_eq!(map.delete_profile(), bplustreemap::DeleteProfile::default());
+}

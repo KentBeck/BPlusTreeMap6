@@ -423,6 +423,10 @@ impl<'a, K, V> LeafMut<'a, K, V> {
                 }
             }
             Some(parent_ptr) => {
+                #[cfg(feature = "delete_profile")]
+                {
+                    self.storage.delete_profile.leaf_rebalance_checks += 1;
+                }
                 if new_len < leaf_min::<K, V>() {
                     // SAFETY: `parent_ptr` is the valid parent `BranchNode` of `self.ptr`.
                     let child_idx =
@@ -574,6 +578,10 @@ impl<'a, K, V> UnderflowLeaf<'a, K, V> {
     where
         K: Clone,
     {
+        #[cfg(feature = "delete_profile")]
+        {
+            self.storage.delete_profile.leaf_borrow_right += 1;
+        }
         // SAFETY: Exclusive access to `parent_ptr`, `leaf_ptr`, and distinct `right_leaf`.
         unsafe {
             let right_leaf = BranchNode::child_at(self.parent_ptr, self.child_idx + 1).unwrap_leaf();
@@ -588,6 +596,10 @@ impl<'a, K, V> UnderflowLeaf<'a, K, V> {
     where
         K: Clone,
     {
+        #[cfg(feature = "delete_profile")]
+        {
+            self.storage.delete_profile.leaf_borrow_left += 1;
+        }
         // SAFETY: Exclusive access to `parent_ptr`, `leaf_ptr`, and distinct `left_leaf`.
         let l_len = unsafe {
             let left_leaf = BranchNode::child_at(self.parent_ptr, self.child_idx - 1).unwrap_leaf();
@@ -610,6 +622,10 @@ impl<'a, K, V> UnderflowLeaf<'a, K, V> {
     /// Merges this leaf with its left sibling (or right sibling if leftmost), deallocates
     /// the emptied leaf, and returns a `BranchUnderflow` handle for its parent `BranchNode`.
     pub(crate) fn merge_with_sibling(self) -> BranchUnderflow<'a, K, V> {
+        #[cfg(feature = "delete_profile")]
+        {
+            self.storage.delete_profile.leaf_merges += 1;
+        }
         // SAFETY: Exclusive access to `parent_ptr`, `leaf_ptr`, and the chosen sibling leaf.
         let saved_next = unsafe {
             if self.child_idx > 0 {
@@ -667,6 +683,10 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
         saved_next: Option<(LeafPtr<K, V>, usize)>,
         mut path: Option<ChildPath>,
     ) -> Self {
+        #[cfg(feature = "delete_profile")]
+        {
+            storage.delete_profile.branch_rebalance_checks += 1;
+        }
         // SAFETY: `branch_ptr` and its parent are valid in `storage`.
         let parent = unsafe { BranchNode::parent(branch_ptr) }.map(|parent_ptr| {
             // SAFETY: `parent_ptr` is the valid parent of `branch_ptr`.
@@ -728,6 +748,10 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
     /// Collapses an empty root `BranchNode` (0 keys, 1 child) and shrinks tree height by 1.
     pub(crate) fn collapse_root(self) -> Option<(LeafMut<'a, K, V>, usize)> {
         debug_assert!(self.is_root() && self.len() == 0);
+        #[cfg(feature = "delete_profile")]
+        {
+            self.storage.delete_profile.root_collapses += 1;
+        }
         // SAFETY: Root branch has 1 remaining child at index 0.
         unsafe {
             let only_child = BranchNode::child_at(self.branch_ptr, 0);
@@ -742,6 +766,10 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
     /// Rotates one key/child from the right sibling `BranchNode` through the parent.
     pub(crate) fn rotate_from_right(self) -> Option<(LeafMut<'a, K, V>, usize)> {
         let (parent_ptr, child_idx) = self.parent.expect("non-root branch");
+        #[cfg(feature = "delete_profile")]
+        {
+            self.storage.delete_profile.branch_rotate_right += 1;
+        }
         // SAFETY: Exclusive access via `self.storage`.
         unsafe {
             BranchNode::rotate_from_right(parent_ptr, child_idx);
@@ -752,6 +780,10 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
     /// Rotates one key/child from the left sibling `BranchNode` through the parent.
     pub(crate) fn rotate_from_left(self) -> Option<(LeafMut<'a, K, V>, usize)> {
         let (parent_ptr, child_idx) = self.parent.expect("non-root branch");
+        #[cfg(feature = "delete_profile")]
+        {
+            self.storage.delete_profile.branch_rotate_left += 1;
+        }
         // SAFETY: Exclusive access via `self.storage`.
         unsafe {
             BranchNode::rotate_from_left(parent_ptr, child_idx - 1);
@@ -763,6 +795,10 @@ impl<'a, K, V> BranchUnderflow<'a, K, V> {
     /// advances the `BranchUnderflow` handle to the parent `BranchNode`.
     pub(crate) fn merge_with_sibling(self) -> Self {
         let (parent_ptr, child_idx) = self.parent.expect("non-root branch");
+        #[cfg(feature = "delete_profile")]
+        {
+            self.storage.delete_profile.branch_merges += 1;
+        }
         // SAFETY: Exclusive access via `self.storage`.
         unsafe {
             if child_idx > 0 {

@@ -17,7 +17,7 @@ pub(crate) use handles::{
 };
 pub(crate) use raw::{branch_cap, branch_min, leaf_cap, leaf_min};
 
-use raw::{LeafNode, LeafPtr, NodePtr};
+use raw::{BranchNode, BranchPtr, LeafNode, LeafPtr, NodePtr};
 
 /// Owning container for a B+ tree's raw node allocations.
 ///
@@ -29,6 +29,8 @@ pub(crate) struct TreeStorage<K, V> {
     pub(super) last_leaf: Option<LeafPtr<K, V>>,
     pub(super) len: usize,
     pub(super) height: usize,
+    #[cfg(feature = "delete_profile")]
+    pub(crate) delete_profile: crate::remove::DeleteProfile,
 }
 
 // SAFETY: `TreeStorage<K, V>` owns all its `K` and `V` values exclusively, just like `BTreeMap<K, V>`.
@@ -46,12 +48,35 @@ impl<K, V> Drop for TreeStorage<K, V> {
 impl<K, V> TreeStorage<K, V> {
     #[inline]
     pub(crate) const fn new() -> Self {
+        Self::from_parts(None, None, None, 0, 0)
+    }
+
+    #[inline]
+    pub(super) const fn from_parts(
+        root: Option<NodePtr<K, V>>,
+        first_leaf: Option<LeafPtr<K, V>>,
+        last_leaf: Option<LeafPtr<K, V>>,
+        len: usize,
+        height: usize,
+    ) -> Self {
         Self {
-            root: None,
-            first_leaf: None,
-            last_leaf: None,
-            len: 0,
-            height: 0,
+            root,
+            first_leaf,
+            last_leaf,
+            len,
+            height,
+            #[cfg(feature = "delete_profile")]
+            delete_profile: crate::remove::DeleteProfile {
+                leaf_rebalance_checks: 0,
+                leaf_borrow_right: 0,
+                leaf_borrow_left: 0,
+                leaf_merges: 0,
+                branch_rebalance_checks: 0,
+                branch_rotate_right: 0,
+                branch_rotate_left: 0,
+                branch_merges: 0,
+                root_collapses: 0,
+            },
         }
     }
 
@@ -89,6 +114,29 @@ impl<K, V> TreeStorage<K, V> {
     #[inline]
     pub(crate) fn root(&self) -> Option<NodeRef<'_, K, V>> {
         self.root.map(NodeRef::from_raw)
+    }
+
+    /// Descends from `root` through `self.height` `BranchNode`s using `choose_child` to pick
+    /// the child slot at each level, returning a shared handle to the target `LeafNode`.
+    ///
+    /// Uses the known `self.height` to avoid loading `BranchHeader::height` and dispatching
+    /// on `NodePtr` enum tags on every level of descent.
+    #[inline]
+    pub(crate) fn descend_to_leaf<F>(&self, mut choose_child: F) -> Option<LeafRef<'_, K, V>>
+    where
+        F: FnMut(&[K]) -> usize,
+    {
+        let mut raw = self.root?.to_erased();
+        for _ in 0..self.height {
+            let branch = BranchPtr::<K, V>::from_erased(raw);
+            // SAFETY: The first `self.height` nodes along any root-to-leaf path are valid `BranchNode`s.
+            raw = unsafe {
+                let child_idx = choose_child(BranchNode::keys(branch));
+                debug_assert!(child_idx <= BranchNode::len(branch));
+                *branch.children_ptr().add(child_idx)
+            };
+        }
+        Some(LeafRef::from_raw(LeafPtr::from_erased(raw)))
     }
 
     /// Returns a shared handle to the leftmost `LeafNode`, if non-empty.
@@ -223,13 +271,7 @@ impl<K: Clone, V: Clone> Clone for TreeStorage<K, V> {
         let mut last_leaf = None;
         // SAFETY: `root` is a valid tree owned by `self` for shared reads.
         let cloned_root = unsafe { root.clone_subtree(&mut first_leaf, &mut last_leaf) };
-        Self {
-            root: Some(cloned_root),
-            first_leaf,
-            last_leaf,
-            len: self.len,
-            height: self.height,
-        }
+        Self::from_parts(Some(cloned_root), first_leaf, last_leaf, self.len, self.height)
     }
 
     fn clone_from(&mut self, source: &Self) {

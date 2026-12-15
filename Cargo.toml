@@ -10,6 +10,8 @@ std = []
 # Uses tiny node capacities (CAP = 4, MIN = 2) to stress-test splits, merges,
 # borrows, and multi-level trees in tests and under Miri.
 small-nodes = []
+# Records per-map deletion rebalancing counts (borrows, rotations, merges, root collapses).
+delete_profile = []
 
 [[bench]]
 name = "comparison"

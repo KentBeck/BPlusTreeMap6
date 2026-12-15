@@ -9,7 +9,39 @@ use crate::node::{
 };
 use crate::search::search_leaf_with_path;
 
+/// Counts structural rebalancing work performed by removals on a [`BPlusTreeMap`].
+///
+/// Available only with the `delete_profile` feature. Call
+/// [`BPlusTreeMap::reset_delete_profile`] after building a tree to isolate the removal phase.
+#[cfg(feature = "delete_profile")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeleteProfile {
+    pub leaf_rebalance_checks: usize,
+    pub leaf_borrow_right: usize,
+    pub leaf_borrow_left: usize,
+    pub leaf_merges: usize,
+    pub branch_rebalance_checks: usize,
+    pub branch_rotate_right: usize,
+    pub branch_rotate_left: usize,
+    pub branch_merges: usize,
+    pub root_collapses: usize,
+}
+
 impl<K, V> BPlusTreeMap<K, V> {
+    /// Returns the accumulated deletion rebalancing counters for this map.
+    #[cfg(feature = "delete_profile")]
+    #[must_use]
+    #[inline]
+    pub fn delete_profile(&self) -> DeleteProfile {
+        self.storage.delete_profile
+    }
+
+    /// Resets the deletion rebalancing counters for this map to zero.
+    #[cfg(feature = "delete_profile")]
+    #[inline]
+    pub fn reset_delete_profile(&mut self) {
+        self.storage.delete_profile = DeleteProfile::default();
+    }
     /// Removes a key from the map, returning the value at the key if the key
     /// was previously in the map.
     pub fn remove<Q>(&mut self, key: &Q) -> Option<V>

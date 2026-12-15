@@ -466,25 +466,19 @@ fn join_trees_with_sep<K: Clone, V>(
         JoinRes::Same(root) => {
             // SAFETY: `root` is the unique root of the joined tree.
             unsafe { root.set_parent(None) };
-            TreeStorage {
-                root: Some(root),
-                first_leaf: Some(l_first),
-                last_leaf: Some(last_leaf),
-                len: total_len,
-                height: max_h,
-            }
+            TreeStorage::from_parts(Some(root), Some(l_first), Some(last_leaf), total_len, max_h)
         }
         JoinRes::Split(c_l, c_sep, c_r) => {
             let new_h = max_h + 1;
             // SAFETY: `c_l` and `c_r` are valid height-`max_h` roots separated by `c_sep`.
             let new_root = unsafe { BranchNode::new_root(new_h as u16, c_l, c_sep, c_r) };
-            TreeStorage {
-                root: Some(NodePtr::Branch(new_root)),
-                first_leaf: Some(l_first),
-                last_leaf: Some(last_leaf),
-                len: total_len,
-                height: new_h,
-            }
+            TreeStorage::from_parts(
+                Some(NodePtr::Branch(new_root)),
+                Some(l_first),
+                Some(last_leaf),
+                total_len,
+                new_h,
+            )
         }
     }
 }
@@ -514,13 +508,7 @@ unsafe fn wrap_piece<K, V>(root: NodePtr<K, V>, height: usize) -> TreeStorage<K,
         let last = rightmost_leaf(root);
         (*first.hdr_ptr()).prev = None;
         (*last.hdr_ptr()).next = None;
-        TreeStorage {
-            root: Some(root),
-            first_leaf: Some(first),
-            last_leaf: Some(last),
-            len: 0,
-            height,
-        }
+        TreeStorage::from_parts(Some(root), Some(first), Some(last), 0, height)
     }
 }
 

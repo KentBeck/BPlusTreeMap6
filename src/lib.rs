@@ -33,6 +33,8 @@ mod remove;
 mod search;
 
 pub use map::BPlusTreeMap;
+#[cfg(feature = "delete_profile")]
+pub use remove::DeleteProfile;
 
 /// Convenience drop-in alias for [`std::collections::BTreeMap`].
 pub type BTreeMap<K, V> = BPlusTreeMap<K, V>;

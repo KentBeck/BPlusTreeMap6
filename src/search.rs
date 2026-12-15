@@ -3,7 +3,7 @@
 use core::borrow::Borrow;
 use core::cmp::Ordering;
 
-use crate::node::{ChildPath, LeafRef, NodeRef, TreeStorage};
+use crate::node::{ChildPath, LeafRef, TreeStorage};
 
 /// Searches a sorted `LeafNode` key slice for `target` using `Ord::cmp`.
 #[inline]
@@ -43,16 +43,7 @@ where
     K: Borrow<Q> + Ord,
     Q: Ord + ?Sized,
 {
-    let mut node = storage.root()?;
-    loop {
-        match node {
-            NodeRef::Leaf(leaf) => return Some(leaf),
-            NodeRef::Branch(branch) => {
-                let child_idx = search_branch_child(branch.keys(), key);
-                node = branch.child_at(child_idx);
-            }
-        }
-    }
+    storage.descend_to_leaf(|keys| search_branch_child(keys, key))
 }
 
 /// Locates the `LeafNode` for `key` and searches its keys.
@@ -83,19 +74,12 @@ where
     K: Borrow<Q> + Ord,
     Q: Ord + ?Sized,
 {
-    let mut node = storage.root()?;
     let mut path = ChildPath::new();
-    loop {
-        match node {
-            NodeRef::Leaf(leaf) => {
-                let res = search_leaf_keys(leaf.keys(), key);
-                return Some((leaf, (res, path)));
-            }
-            NodeRef::Branch(branch) => {
-                let child_idx = search_branch_child(branch.keys(), key);
-                path.push(child_idx);
-                node = branch.child_at(child_idx);
-            }
-        }
-    }
+    let leaf = storage.descend_to_leaf(|keys| {
+        let child_idx = search_branch_child(keys, key);
+        path.push(child_idx);
+        child_idx
+    })?;
+    let res = search_leaf_keys(leaf.keys(), key);
+    Some((leaf, (res, path)))
 }
