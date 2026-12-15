@@ -211,6 +211,56 @@ impl<K, V> ExactSizeIterator for IntoIter<K, V> {
 
 impl<K, V> FusedIterator for IntoIter<K, V> {}
 
+/// Implements `Default`, `Iterator`, `DoubleEndedIterator`, `ExactSizeIterator`, and
+/// `FusedIterator` for a thin projection wrapper around `Iter`, `IterMut`, or `IntoIter`.
+macro_rules! impl_proj_iter {
+    ($name:ident < $($lt:lifetime,)? K, V >, inner: $inner:ident, item: $item:ty, map: $proj:expr) => {
+        impl<$($lt,)? K, V> Default for $name<$($lt,)? K, V> {
+            #[inline]
+            fn default() -> Self {
+                Self {
+                    inner: $inner::default(),
+                }
+            }
+        }
+
+        impl<$($lt,)? K, V> Iterator for $name<$($lt,)? K, V> {
+            type Item = $item;
+
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                self.inner.next().map($proj)
+            }
+
+            #[inline]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                self.inner.size_hint()
+            }
+
+            #[inline]
+            fn last(mut self) -> Option<Self::Item> {
+                self.next_back()
+            }
+        }
+
+        impl<$($lt,)? K, V> DoubleEndedIterator for $name<$($lt,)? K, V> {
+            #[inline]
+            fn next_back(&mut self) -> Option<Self::Item> {
+                self.inner.next_back().map($proj)
+            }
+        }
+
+        impl<$($lt,)? K, V> ExactSizeIterator for $name<$($lt,)? K, V> {
+            #[inline]
+            fn len(&self) -> usize {
+                self.inner.len()
+            }
+        }
+
+        impl<$($lt,)? K, V> FusedIterator for $name<$($lt,)? K, V> {}
+    };
+}
+
 /// An iterator over the keys of a [`BPlusTreeMap`].
 pub struct Keys<'a, K, V> {
     inner: Iter<'a, K, V>,
@@ -225,55 +275,13 @@ impl<K, V> Clone for Keys<'_, K, V> {
     }
 }
 
-impl<K, V> Default for Keys<'_, K, V> {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            inner: Iter::default(),
-        }
-    }
-}
-
 impl<K: fmt::Debug, V> fmt::Debug for Keys<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.clone()).finish()
     }
 }
 
-impl<'a, K, V> Iterator for Keys<'a, K, V> {
-    type Item = &'a K;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(k, _)| k)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-
-    #[inline]
-    fn last(mut self) -> Option<Self::Item> {
-        self.next_back()
-    }
-}
-
-impl<'a, K, V> DoubleEndedIterator for Keys<'a, K, V> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|(k, _)| k)
-    }
-}
-
-impl<K, V> ExactSizeIterator for Keys<'_, K, V> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-}
-
-impl<K, V> FusedIterator for Keys<'_, K, V> {}
+impl_proj_iter!(Keys<'a, K, V>, inner: Iter, item: &'a K, map: |(k, _)| k);
 
 /// An iterator over the values of a [`BPlusTreeMap`].
 pub struct Values<'a, K, V> {
@@ -289,68 +297,17 @@ impl<K, V> Clone for Values<'_, K, V> {
     }
 }
 
-impl<K, V> Default for Values<'_, K, V> {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            inner: Iter::default(),
-        }
-    }
-}
-
 impl<K, V: fmt::Debug> fmt::Debug for Values<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.clone()).finish()
     }
 }
 
-impl<'a, K, V> Iterator for Values<'a, K, V> {
-    type Item = &'a V;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(_, v)| v)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-
-    #[inline]
-    fn last(mut self) -> Option<Self::Item> {
-        self.next_back()
-    }
-}
-
-impl<'a, K, V> DoubleEndedIterator for Values<'a, K, V> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|(_, v)| v)
-    }
-}
-
-impl<K, V> ExactSizeIterator for Values<'_, K, V> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-}
-
-impl<K, V> FusedIterator for Values<'_, K, V> {}
+impl_proj_iter!(Values<'a, K, V>, inner: Iter, item: &'a V, map: |(_, v)| v);
 
 /// A mutable iterator over the values of a [`BPlusTreeMap`].
 pub struct ValuesMut<'a, K, V> {
     inner: IterMut<'a, K, V>,
-}
-
-impl<K, V> Default for ValuesMut<'_, K, V> {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            inner: IterMut::default(),
-        }
-    }
 }
 
 impl<K, V: fmt::Debug> fmt::Debug for ValuesMut<'_, K, V> {
@@ -359,53 +316,11 @@ impl<K, V: fmt::Debug> fmt::Debug for ValuesMut<'_, K, V> {
     }
 }
 
-impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
-    type Item = &'a mut V;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(_, v)| v)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-
-    #[inline]
-    fn last(mut self) -> Option<Self::Item> {
-        self.next_back()
-    }
-}
-
-impl<'a, K, V> DoubleEndedIterator for ValuesMut<'a, K, V> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|(_, v)| v)
-    }
-}
-
-impl<K, V> ExactSizeIterator for ValuesMut<'_, K, V> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-}
-
-impl<K, V> FusedIterator for ValuesMut<'_, K, V> {}
+impl_proj_iter!(ValuesMut<'a, K, V>, inner: IterMut, item: &'a mut V, map: |(_, v)| v);
 
 /// An owning iterator over the keys of a [`BPlusTreeMap`].
 pub struct IntoKeys<K, V> {
     inner: IntoIter<K, V>,
-}
-
-impl<K, V> Default for IntoKeys<K, V> {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            inner: IntoIter::default(),
-        }
-    }
 }
 
 impl<K: fmt::Debug, V> fmt::Debug for IntoKeys<K, V> {
@@ -414,53 +329,11 @@ impl<K: fmt::Debug, V> fmt::Debug for IntoKeys<K, V> {
     }
 }
 
-impl<K, V> Iterator for IntoKeys<K, V> {
-    type Item = K;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(k, _)| k)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-
-    #[inline]
-    fn last(mut self) -> Option<Self::Item> {
-        self.next_back()
-    }
-}
-
-impl<K, V> DoubleEndedIterator for IntoKeys<K, V> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|(k, _)| k)
-    }
-}
-
-impl<K, V> ExactSizeIterator for IntoKeys<K, V> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-}
-
-impl<K, V> FusedIterator for IntoKeys<K, V> {}
+impl_proj_iter!(IntoKeys<K, V>, inner: IntoIter, item: K, map: |(k, _)| k);
 
 /// An owning iterator over the values of a [`BPlusTreeMap`].
 pub struct IntoValues<K, V> {
     inner: IntoIter<K, V>,
-}
-
-impl<K, V> Default for IntoValues<K, V> {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            inner: IntoIter::default(),
-        }
-    }
 }
 
 impl<K, V: fmt::Debug> fmt::Debug for IntoValues<K, V> {
@@ -469,40 +342,7 @@ impl<K, V: fmt::Debug> fmt::Debug for IntoValues<K, V> {
     }
 }
 
-impl<K, V> Iterator for IntoValues<K, V> {
-    type Item = V;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(_, v)| v)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-
-    #[inline]
-    fn last(mut self) -> Option<Self::Item> {
-        self.next_back()
-    }
-}
-
-impl<K, V> DoubleEndedIterator for IntoValues<K, V> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|(_, v)| v)
-    }
-}
-
-impl<K, V> ExactSizeIterator for IntoValues<K, V> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-}
-
-impl<K, V> FusedIterator for IntoValues<K, V> {}
+impl_proj_iter!(IntoValues<K, V>, inner: IntoIter, item: V, map: |(_, v)| v);
 
 impl<K, V> BPlusTreeMap<K, V> {
     /// Gets an iterator over the entries of the map, sorted by key.
