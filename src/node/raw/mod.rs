@@ -159,11 +159,6 @@ macro_rules! define_node_ptr {
             }
 
             #[inline]
-            pub(crate) fn addr(self) -> usize {
-                self.0.as_ptr() as usize
-            }
-
-            #[inline]
             pub(super) fn base(self) -> *mut u8 {
                 self.0.as_ptr()
             }
@@ -177,6 +172,11 @@ define_node_ptr!(
 );
 
 impl<K, V> LeafPtr<K, V> {
+    #[inline]
+    pub(crate) fn addr(self) -> usize {
+        self.0.as_ptr() as usize
+    }
+
     #[inline]
     pub(crate) fn hdr_ptr(self) -> *mut LeafHeader<K, V> {
         self.base().cast::<LeafHeader<K, V>>()
@@ -202,8 +202,8 @@ define_node_ptr!(
 
 impl<K, V> BranchPtr<K, V> {
     #[inline]
-    pub(crate) fn hdr_ptr(self) -> *mut BranchHeader<K, V> {
-        self.base().cast::<BranchHeader<K, V>>()
+    pub(crate) fn hdr_ptr(self) -> *mut BranchHeader {
+        self.base().cast::<BranchHeader>()
     }
 
     #[inline]
@@ -251,17 +251,15 @@ impl<K, V> Eq for NodePtr<K, V> {}
 #[repr(C)]
 pub(crate) struct LeafHeader<K, V> {
     pub(crate) len: u16,
-    pub(crate) parent: Option<BranchPtr<K, V>>,
     pub(crate) prev: Option<LeafPtr<K, V>>,
     pub(crate) next: Option<LeafPtr<K, V>>,
 }
 
 /// Header placed at byte offset 0 of every `BranchNode` allocation.
 #[repr(C)]
-pub(crate) struct BranchHeader<K, V> {
+pub(crate) struct BranchHeader {
     pub(crate) len: u16,
     pub(crate) height: u16,
-    pub(crate) parent: Option<BranchPtr<K, V>>,
 }
 
 /// Compile-time layout constants for a `LeafNode` block of `(K, V)`.
@@ -290,14 +288,13 @@ pub(super) struct BranchSpec<K, V>(PhantomData<(K, V)>);
 
 impl<K, V> BranchSpec<K, V> {
     pub(super) const CAP: usize = branch_cap::<K>();
-    pub(super) const KEYS_OFFSET: usize =
-        align_up(size_of::<BranchHeader<K, V>>(), align_of::<K>());
+    pub(super) const KEYS_OFFSET: usize = align_up(size_of::<BranchHeader>(), align_of::<K>());
     pub(super) const CHILDREN_OFFSET: usize = align_up(
         Self::KEYS_OFFSET + Self::CAP * size_of::<K>(),
         align_of::<ErasedPtr>(),
     );
     const ALIGN: usize = max_usize(
-        align_of::<BranchHeader<K, V>>(),
+        align_of::<BranchHeader>(),
         max_usize(align_of::<K>(), align_of::<ErasedPtr>()),
     );
     const SIZE: usize = align_up(
@@ -356,28 +353,6 @@ impl<K, V> NodePtr<K, V> {
         match self {
             NodePtr::Branch(p) => p,
             NodePtr::Leaf(_) => unreachable!("expected BranchNode child"),
-        }
-    }
-
-    /// Sets `parent` on the pointed-to node.
-    ///
-    /// # Safety
-    /// `self` must point to a valid, exclusively accessible node allocation.
-    #[inline]
-    pub(crate) unsafe fn set_parent(self, parent: Option<BranchPtr<K, V>>) {
-        match self {
-            NodePtr::Leaf(leaf) => {
-                // SAFETY: Caller guarantees exclusive access to `leaf`.
-                unsafe {
-                    (*leaf.hdr_ptr()).parent = parent;
-                }
-            }
-            NodePtr::Branch(branch) => {
-                // SAFETY: Caller guarantees exclusive access to `branch`.
-                unsafe {
-                    (*branch.hdr_ptr()).parent = parent;
-                }
-            }
         }
     }
 
@@ -613,7 +588,6 @@ impl<K, V> NodePtr<K, V> {
                     // SAFETY: `dst_ptr` and `cloned_child` are uniquely owned.
                     unsafe {
                         dst_ptr.children_ptr().add(i).write(cloned_child.to_erased());
-                        cloned_child.set_parent(Some(dst_ptr));
                     }
                     guard.cloned_children = i + 1;
                 }

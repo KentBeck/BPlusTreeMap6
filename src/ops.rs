@@ -7,9 +7,10 @@ use core::iter::FusedIterator;
 use core::ops::{Bound, RangeBounds};
 
 use crate::map::BPlusTreeMap;
-use crate::node::{BulkBuilder, LeafMut, join_trees, split_off_storage};
+use crate::node::{
+    BulkBuilder, LeafMut, join_trees, remove_with_next_storage, split_off_storage,
+};
 use crate::range::{resolve_start_bound, validate_range_bounds};
-use crate::remove::remove_from_leaf;
 
 /// An iterator produced by calling [`BPlusTreeMap::extract_if`].
 pub struct ExtractIf<'a, K, V, F>
@@ -65,7 +66,14 @@ where
             };
 
             if should_extract {
-                let (kv, next_pos) = remove_from_leaf(leaf, idx);
+                let (kv, next_pos) = match leaf.try_remove_no_underflow(idx) {
+                    Ok(res) => res,
+                    Err(leaf) => {
+                        let target = leaf.key_at(idx).clone();
+                        remove_with_next_storage(leaf.into_storage(), |k| k.cmp(&target))
+                            .expect("extract_if target exists")
+                    }
+                };
                 self.curr = next_pos;
                 return Some(kv);
             } else {

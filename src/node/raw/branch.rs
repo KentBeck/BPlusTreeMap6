@@ -5,8 +5,7 @@ use core::ptr::{self, NonNull};
 use core::slice;
 
 use super::{
-    BlockDeallocGuard, BranchHeader, BranchPtr, BranchSpec, ErasedPtr, LeafPtr, NodePtr,
-    branch_min,
+    BlockDeallocGuard, BranchHeader, BranchPtr, BranchSpec, LeafPtr, NodePtr, branch_min,
 };
 
 /// Namespace of low-level operations on `BranchPtr<K, V>` blocks.
@@ -26,11 +25,7 @@ impl BranchNode {
         let ptr = BranchPtr::from_erased(nn);
         // SAFETY: `ptr` was just allocated with `BranchSpec::LAYOUT`.
         unsafe {
-            ptr.hdr_ptr().write(BranchHeader {
-                len: 0,
-                height,
-                parent: None,
-            });
+            ptr.hdr_ptr().write(BranchHeader { len: 0, height });
         }
         ptr
     }
@@ -70,8 +65,6 @@ impl BranchNode {
             ptr.children_ptr().write(left.to_erased());
             ptr.children_ptr().add(1).write(right.to_erased());
             (*ptr.hdr_ptr()).len = 1;
-            left.set_parent(Some(ptr));
-            right.set_parent(Some(ptr));
         }
         ptr
     }
@@ -86,12 +79,6 @@ impl BranchNode {
     pub(crate) unsafe fn height<K, V>(ptr: BranchPtr<K, V>) -> usize {
         // SAFETY: Caller guarantees `ptr` is valid.
         unsafe { (*ptr.hdr_ptr()).height as usize }
-    }
-
-    #[inline]
-    pub(crate) unsafe fn parent<K, V>(ptr: BranchPtr<K, V>) -> Option<BranchPtr<K, V>> {
-        // SAFETY: Caller guarantees `ptr` is valid.
-        unsafe { (*ptr.hdr_ptr()).parent }
     }
 
     #[inline]
@@ -132,38 +119,6 @@ impl BranchNode {
         }
     }
 
-    /// Finds the slot index of `child` inside `children[..=len]`.
-    #[inline]
-    pub(crate) unsafe fn index_of_child<K, V>(ptr: BranchPtr<K, V>, child: ErasedPtr) -> usize {
-        // SAFETY: Caller guarantees `ptr` is valid and `children[..=len]` are initialized.
-        unsafe {
-            let count = Self::len(ptr) + 1;
-            let slice = slice::from_raw_parts(ptr.children_ptr(), count);
-            slice
-                .iter()
-                .position(|&p| p == child)
-                .expect("child pointer not found in parent BranchNode")
-        }
-    }
-
-    /// Sets `parent = Some(self_ptr)` on children in `start..end`.
-    ///
-    /// # Safety
-    /// `self_ptr` and its children in `start..end` must be exclusively accessible.
-    pub(crate) unsafe fn sync_children_parents<K, V>(
-        self_ptr: BranchPtr<K, V>,
-        start: usize,
-        end: usize,
-    ) {
-        // SAFETY: Caller guarantees exclusive access.
-        unsafe {
-            debug_assert!(end <= Self::len(self_ptr) + 1);
-            for i in start..end {
-                Self::child_at(self_ptr, i).set_parent(Some(self_ptr));
-            }
-        }
-    }
-
     /// Inserts `(sep, right_child)` at key index `idx` (`right_child` at `children[idx + 1]`).
     ///
     /// # Safety
@@ -190,8 +145,6 @@ impl BranchNode {
             k_base.add(idx).write(sep);
             c_base.add(idx + 1).write(right_child.to_erased());
             (*self_ptr.hdr_ptr()).len = (len + 1) as u16;
-
-            right_child.set_parent(Some(self_ptr));
         }
     }
 
@@ -266,11 +219,6 @@ impl BranchNode {
             (*self_ptr.hdr_ptr()).len = mid as u16;
             (*right_ptr.hdr_ptr()).len = right_len as u16;
 
-            if idx < mid {
-                right_child.set_parent(Some(self_ptr));
-            }
-            Self::sync_children_parents(right_ptr, 0, right_len + 1);
-
             (promoted, right_ptr)
         }
     }
@@ -334,7 +282,6 @@ impl BranchNode {
             rc.write(moved_child);
             (*right_ptr.hdr_ptr()).len = (r_len + 1) as u16;
 
-            Self::child_at(right_ptr, 0).set_parent(Some(right_ptr));
             parent_ptr.keys_ptr().add(key_idx).write(promoted);
         }
     }
@@ -371,7 +318,6 @@ impl BranchNode {
             left_ptr.children_ptr().add(l_len + 1).write(moved_child);
             (*left_ptr.hdr_ptr()).len = (l_len + 1) as u16;
 
-            Self::child_at(left_ptr, l_len + 1).set_parent(Some(left_ptr));
             parent_ptr.keys_ptr().add(key_idx).write(promoted);
         }
     }
@@ -410,8 +356,6 @@ impl BranchNode {
             let new_len = l_len + 1 + r_len;
             (*left_ptr.hdr_ptr()).len = new_len as u16;
             (*right_ptr.hdr_ptr()).len = 0;
-
-            Self::sync_children_parents(left_ptr, l_len + 1, new_len + 1);
         }
     }
 }

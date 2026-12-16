@@ -4,9 +4,7 @@ use alloc::alloc::{alloc, handle_alloc_error};
 use core::ptr::{self, NonNull};
 use core::slice;
 
-use super::{
-    BlockDeallocGuard, BranchPtr, LeafHeader, LeafPtr, LeafSpec, SliceDropGuard, leaf_min,
-};
+use super::{BlockDeallocGuard, LeafHeader, LeafPtr, LeafSpec, SliceDropGuard, leaf_min};
 
 /// Namespace of low-level operations on `LeafPtr<K, V>` blocks.
 pub(crate) struct LeafNode;
@@ -26,7 +24,6 @@ impl LeafNode {
         unsafe {
             ptr.hdr_ptr().write(LeafHeader {
                 len: 0,
-                parent: None,
                 prev: None,
                 next: None,
             });
@@ -99,12 +96,6 @@ impl LeafNode {
     pub(crate) unsafe fn prev<K, V>(ptr: LeafPtr<K, V>) -> Option<LeafPtr<K, V>> {
         // SAFETY: Caller guarantees `ptr` is valid.
         unsafe { (*ptr.hdr_ptr()).prev }
-    }
-
-    #[inline]
-    pub(crate) unsafe fn parent<K, V>(ptr: LeafPtr<K, V>) -> Option<BranchPtr<K, V>> {
-        // SAFETY: Caller guarantees `ptr` is valid.
-        unsafe { (*ptr.hdr_ptr()).parent }
     }
 
     #[inline]

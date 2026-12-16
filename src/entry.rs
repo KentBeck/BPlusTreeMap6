@@ -1,11 +1,13 @@
 //! Safe Entry API (`Entry`, `OccupiedEntry`, `VacantEntry`) matching [`std::collections::btree_map`].
 
+use core::cmp::Ordering;
 use core::fmt;
 
 use crate::insert::insert_into_leaf;
 use crate::map::BPlusTreeMap;
-use crate::node::{LeafMut, TreeStorage};
-use crate::remove::remove_from_leaf;
+use crate::node::{
+    LeafMut, TreeStorage, pop_first_storage, pop_last_storage, remove_storage_by_cmp,
+};
 use crate::search::search_leaf_in;
 
 /// A view into a single entry in a map, which may either be vacant or occupied.
@@ -27,10 +29,19 @@ pub struct VacantEntry<'a, K, V> {
     target: VacantTarget<'a, K, V>,
 }
 
+/// Strategy for re-locating an `OccupiedEntry` during recursive removal if its leaf underflows,
+/// preserving `std::collections::btree_map::OccupiedEntry::remove` without a `K: Ord` bound.
+enum RemoveMode<K> {
+    First,
+    Last,
+    ByCmp(fn(&K, &K) -> Ordering),
+}
+
 /// A view into an occupied entry in a [`BPlusTreeMap`].
 pub struct OccupiedEntry<'a, K, V> {
     leaf: LeafMut<'a, K, V>,
     idx: usize,
+    mode: RemoveMode<K>,
 }
 
 impl<K: fmt::Debug + Ord, V: fmt::Debug> fmt::Debug for Entry<'_, K, V> {
@@ -191,7 +202,11 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
             VacantTarget::Empty(storage) => storage.insert_first_entry(self.key, value),
             VacantTarget::Leaf(leaf, idx) => insert_into_leaf(leaf, idx, self.key, value),
         };
-        OccupiedEntry { leaf, idx }
+        OccupiedEntry {
+            leaf,
+            idx,
+            mode: RemoveMode::ByCmp(K::cmp),
+        }
     }
 }
 
@@ -209,7 +224,22 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
     where
         K: Clone,
     {
-        remove_from_leaf(self.leaf, self.idx).0
+        match self.leaf.try_remove_no_underflow(self.idx) {
+            Ok((kv, _)) => kv,
+            Err(leaf) => match self.mode {
+                RemoveMode::First => {
+                    pop_first_storage(leaf.into_storage()).expect("occupied entry exists")
+                }
+                RemoveMode::Last => {
+                    pop_last_storage(leaf.into_storage()).expect("occupied entry exists")
+                }
+                RemoveMode::ByCmp(cmp) => {
+                    let target = leaf.key_at(self.idx).clone();
+                    remove_storage_by_cmp(leaf.into_storage(), |k| cmp(k, &target))
+                        .expect("occupied entry exists")
+                }
+            },
+        }
     }
 
     /// Gets a reference to the value in the entry.
@@ -267,7 +297,11 @@ impl<K, V> BPlusTreeMap<K, V> {
             .leaf_mut_with(|s| search_leaf_in(s, &key))
             .expect("non-empty tree must have a leaf");
         match res {
-            Ok(idx) => Entry::Occupied(OccupiedEntry { leaf, idx }),
+            Ok(idx) => Entry::Occupied(OccupiedEntry {
+                leaf,
+                idx,
+                mode: RemoveMode::ByCmp(K::cmp),
+            }),
             Err(idx) => Entry::Vacant(VacantEntry {
                 key,
                 target: VacantTarget::Leaf(leaf, idx),
@@ -280,7 +314,11 @@ impl<K, V> BPlusTreeMap<K, V> {
     #[must_use]
     pub fn first_entry(&mut self) -> Option<OccupiedEntry<'_, K, V>> {
         let leaf = self.storage.first_leaf_mut()?;
-        Some(OccupiedEntry { leaf, idx: 0 })
+        Some(OccupiedEntry {
+            leaf,
+            idx: 0,
+            mode: RemoveMode::First,
+        })
     }
 
     /// Returns the last entry in the map for in-place manipulation.
@@ -289,6 +327,10 @@ impl<K, V> BPlusTreeMap<K, V> {
     pub fn last_entry(&mut self) -> Option<OccupiedEntry<'_, K, V>> {
         let leaf = self.storage.last_leaf_mut()?;
         let idx = leaf.len() - 1;
-        Some(OccupiedEntry { leaf, idx })
+        Some(OccupiedEntry {
+            leaf,
+            idx,
+            mode: RemoveMode::Last,
+        })
     }
 }

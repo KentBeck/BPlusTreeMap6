@@ -175,7 +175,6 @@ unsafe fn rebalance_branch_pair<K, V>(
 
             (*left_ptr.hdr_ptr()).len = target_left as u16;
             (*right_ptr.hdr_ptr()).len = target_right as u16;
-            BranchNode::sync_children_parents(left_ptr, l_len + 1, target_left + 1);
         } else if l_len > target_left {
             // Push `move_k` keys from `left` through `sep` into `right`.
             let move_k = l_len - target_left;
@@ -194,7 +193,6 @@ unsafe fn rebalance_branch_pair<K, V>(
 
             (*left_ptr.hdr_ptr()).len = target_left as u16;
             (*right_ptr.hdr_ptr()).len = target_right as u16;
-            BranchNode::sync_children_parents(right_ptr, 0, move_k);
         } else {
             new_sep = sep;
         }
@@ -287,7 +285,6 @@ unsafe fn branch_insert_split<K, V>(
     // SAFETY: Caller guarantees exclusive ownership of `b`, `c_l`, and `c_r`.
     unsafe {
         b.children_ptr().add(idx).write(c_l.to_erased());
-        c_l.set_parent(Some(b));
         if !BranchNode::is_full(b) {
             BranchNode::insert_at(b, idx, c_sep, c_r);
             JoinRes::Same(NodePtr::Branch(b))
@@ -328,7 +325,6 @@ unsafe fn join_right<K, V>(
             // SAFETY: `b` and `merged` are uniquely owned.
             unsafe {
                 b.children_ptr().add(last_idx).write(merged.to_erased());
-                merged.set_parent(Some(b));
             }
             JoinRes::Same(NodePtr::Branch(b))
         }
@@ -366,7 +362,6 @@ unsafe fn join_left<K, V>(
             // SAFETY: `b` and `merged` are uniquely owned.
             unsafe {
                 b.children_ptr().write(merged.to_erased());
-                merged.set_parent(Some(b));
             }
             JoinRes::Same(NodePtr::Branch(b))
         }
@@ -464,8 +459,6 @@ fn join_trees_with_sep<K: Clone, V>(
 
     match res {
         JoinRes::Same(root) => {
-            // SAFETY: `root` is the unique root of the joined tree.
-            unsafe { root.set_parent(None) };
             TreeStorage::from_parts(Some(root), Some(l_first), Some(last_leaf), total_len, max_h)
         }
         JoinRes::Split(c_l, c_sep, c_r) => {
@@ -503,7 +496,6 @@ pub(crate) fn join_trees<K: Clone, V>(
 unsafe fn wrap_piece<K, V>(root: NodePtr<K, V>, height: usize) -> TreeStorage<K, V> {
     // SAFETY: Caller guarantees unique ownership of `root`.
     unsafe {
-        root.set_parent(None);
         let first = leftmost_leaf(root);
         let last = rightmost_leaf(root);
         (*first.hdr_ptr()).prev = None;
@@ -544,7 +536,6 @@ unsafe fn build_branch_piece<K, V>(
             num_keys + 1,
         );
         (*dst.hdr_ptr()).len = num_keys as u16;
-        BranchNode::sync_children_parents(dst, 0, num_keys + 1);
         wrap_piece(NodePtr::Branch(dst), height)
     }
 }
@@ -858,7 +849,6 @@ impl<K, V> BulkBuilder<K, V> {
                                 .add(len + 1)
                                 .write(right_node.to_erased());
                             (*branch_ptr.hdr_ptr()).len = (len + 1) as u16;
-                            right_node.set_parent(Some(branch_ptr));
                             return;
                         }
 
@@ -896,7 +886,7 @@ impl<K, V> BulkBuilder<K, V> {
         unsafe {
             if LeafNode::len(last_leaf) < leaf_min::<K, V>() {
                 let prev_leaf = LeafNode::prev(last_leaf).expect("non-root leaf has prev");
-                let parent_ptr = LeafNode::parent(last_leaf).expect("non-root leaf has parent");
+                let parent_ptr = self.right_spine[1].expect("height >= 1 has level-1 right spine");
                 let parent_len = BranchNode::len(parent_ptr);
                 // Clone the new separator FIRST for panic safety, then rebalance evenly.
                 let new_sep = leaf_rebalance_sep_key(prev_leaf, last_leaf).clone();

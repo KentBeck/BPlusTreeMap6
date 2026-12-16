@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::map::BPlusTreeMap;
-use crate::node::{LeafRef, NodeId, NodeRef, branch_cap, branch_min, leaf_cap, leaf_min};
+use crate::node::{LeafRef, NodeRef, branch_cap, branch_min, leaf_cap, leaf_min};
 
 impl<K: Ord, V> BPlusTreeMap<K, V> {
     /// Asserts that all B+ tree invariants hold. Panics with a diagnostic message if any
@@ -45,7 +45,7 @@ impl<K: Ord, V> BPlusTreeMap<K, V> {
         check_node(
             root,
             self.storage.height(),
-            None,
+            true,
             None,
             None,
             &mut dfs_leaves,
@@ -138,17 +138,15 @@ fn check_keys_and_bounds<K: Ord>(
 fn check_node<'a, K: Ord, V>(
     node: NodeRef<'a, K, V>,
     expected_height: usize,
-    expected_parent: Option<NodeId>,
+    is_root: bool,
     lower_bound: Option<&'a K>,
     upper_bound: Option<&'a K>,
     dfs_leaves: &mut Vec<LeafRef<'a, K, V>>,
     total_len: &mut usize,
 ) {
-    let is_root = expected_parent.is_none();
     match node {
         NodeRef::Leaf(leaf) => {
             assert_eq!(expected_height, 0, "LeafNode found at non-zero height");
-            assert_eq!(leaf.parent_id(), expected_parent, "LeafNode parent mismatch");
 
             let keys = leaf.keys();
             check_keys_and_bounds(
@@ -171,11 +169,6 @@ fn check_node<'a, K: Ord, V>(
                 expected_height,
                 "BranchNode height field mismatch"
             );
-            assert_eq!(
-                branch.parent_id(),
-                expected_parent,
-                "BranchNode parent mismatch"
-            );
 
             let keys = branch.keys();
             check_keys_and_bounds(
@@ -188,7 +181,6 @@ fn check_node<'a, K: Ord, V>(
                 upper_bound,
             );
 
-            let my_id = branch.id();
             let len = keys.len();
             for i in 0..=len {
                 let child = branch.child_at(i);
@@ -197,7 +189,7 @@ fn check_node<'a, K: Ord, V>(
                 check_node(
                     child,
                     expected_height - 1,
-                    Some(my_id),
+                    false,
                     child_lo,
                     child_hi,
                     dfs_leaves,
