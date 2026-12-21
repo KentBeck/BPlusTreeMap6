@@ -331,6 +331,60 @@ impl Drop for BlockDeallocGuard {
     }
 }
 
+/// Drops a uniquely owned `LeafNode` (initialized entries + block) unless disarmed.
+struct LeafDeallocGuard<K, V>(Option<LeafPtr<K, V>>);
+
+impl<K, V> Drop for LeafDeallocGuard<K, V> {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.0.take() {
+            // SAFETY: Caller transferred unique ownership of `ptr`.
+            unsafe {
+                LeafNode::dealloc(ptr);
+            }
+        }
+    }
+}
+
+/// Drops a uniquely owned `BranchNode` (separator keys + block) unless disarmed.
+struct BranchDeallocGuard<K, V>(Option<BranchPtr<K, V>>);
+
+impl<K, V> Drop for BranchDeallocGuard<K, V> {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.0.take() {
+            // SAFETY: Caller transferred unique ownership of `ptr`.
+            unsafe {
+                BranchNode::dealloc(ptr);
+            }
+        }
+    }
+}
+
+/// Drains and drops `branch.children[next..end]`, resuming through unwind if a child panics.
+struct ChildRangeDrop<K, V, const DROP_LEAVES: bool> {
+    branch: BranchPtr<K, V>,
+    next: usize,
+    end: usize,
+}
+
+impl<K, V, const DROP_LEAVES: bool> ChildRangeDrop<K, V, DROP_LEAVES> {
+    fn drain(&mut self) {
+        while self.next < self.end {
+            let i = self.next;
+            self.next += 1;
+            // SAFETY: Caller guarantees `branch` and `children[next..end]` are uniquely owned.
+            unsafe {
+                BranchNode::child_at(self.branch, i).drop_nodes::<DROP_LEAVES>();
+            }
+        }
+    }
+}
+
+impl<K, V, const DROP_LEAVES: bool> Drop for ChildRangeDrop<K, V, DROP_LEAVES> {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
+
 impl<K, V> NodePtr<K, V> {
     #[inline]
     pub(crate) fn to_erased(self) -> ErasedPtr {
@@ -363,74 +417,31 @@ impl<K, V> NodePtr<K, V> {
     /// `self` must be the unique owning root of a valid subtree whose nodes are not aliased.
     unsafe fn drop_nodes<const DROP_LEAVES: bool>(self) {
         match self {
-            NodePtr::Leaf(leaf) => {
-                if DROP_LEAVES {
-                    // SAFETY: `leaf` is uniquely owned.
-                    unsafe {
-                        LeafNode::dealloc(leaf);
-                    }
+            NodePtr::Leaf(leaf) if DROP_LEAVES => {
+                // SAFETY: `leaf` is uniquely owned.
+                unsafe {
+                    LeafNode::dealloc(leaf);
                 }
             }
+            NodePtr::Leaf(_) => {}
             NodePtr::Branch(branch) => {
-                struct BranchDropGuard<K, V, const DROP_LEAVES: bool> {
-                    branch: BranchPtr<K, V>,
-                    next_child: usize,
-                    num_children: usize,
-                    height: u16,
-                }
-                impl<K, V, const DROP_LEAVES: bool> BranchDropGuard<K, V, DROP_LEAVES> {
-                    fn drop_remaining(&mut self) {
-                        while self.next_child < self.num_children {
-                            let i = self.next_child;
-                            self.next_child += 1;
-                            // SAFETY: `i < num_children`, so `children[i]` is initialized.
-                            let child = unsafe {
-                                let raw = *self.branch.children_ptr().add(i);
-                                if self.height == 1 {
-                                    NodePtr::Leaf(LeafPtr::<K, V>::from_erased(raw))
-                                } else {
-                                    NodePtr::Branch(BranchPtr::<K, V>::from_erased(raw))
-                                }
-                            };
-                            // SAFETY: Each child is uniquely owned by this subtree.
-                            unsafe {
-                                child.drop_nodes::<DROP_LEAVES>();
-                            }
-                        }
-                    }
-                }
-                impl<K, V, const DROP_LEAVES: bool> Drop for BranchDropGuard<K, V, DROP_LEAVES> {
-                    fn drop(&mut self) {
-                        struct FinalBranchFree<K, V>(BranchPtr<K, V>);
-                        impl<K, V> Drop for FinalBranchFree<K, V> {
-                            fn drop(&mut self) {
-                                // SAFETY: `self.0` is uniquely owned.
-                                unsafe {
-                                    BranchNode::dealloc(self.0);
-                                }
-                            }
-                        }
-                        let _free_branch = FinalBranchFree(self.branch);
-                        self.drop_remaining();
-                    }
-                }
+                // Declared first so it drops LAST — after `children` finishes draining.
+                let _free_branch = BranchDeallocGuard(Some(branch));
 
                 // SAFETY: `branch` is valid and uniquely owned.
-                let (num_children, height) = unsafe {
-                    let h = &*branch.hdr_ptr();
-                    (h.len as usize + 1, h.height)
-                };
-                let mut guard = BranchDropGuard::<K, V, DROP_LEAVES> {
-                    branch,
-                    next_child: 0,
-                    num_children: if !DROP_LEAVES && height == 1 {
+                let end = unsafe {
+                    if !DROP_LEAVES && BranchNode::height(branch) == 1 {
                         0
                     } else {
-                        num_children
-                    },
-                    height,
+                        BranchNode::len(branch) + 1
+                    }
                 };
-                guard.drop_remaining();
+                let mut children = ChildRangeDrop::<K, V, DROP_LEAVES> {
+                    branch,
+                    next: 0,
+                    end,
+                };
+                children.drain();
             }
         }
     }
@@ -477,20 +488,7 @@ impl<K, V> NodePtr<K, V> {
         match self {
             NodePtr::Leaf(src_ptr) => {
                 let dst_ptr = LeafNode::alloc::<K, V>();
-
-                struct LeafAllocGuard<K, V>(Option<LeafPtr<K, V>>);
-                impl<K, V> Drop for LeafAllocGuard<K, V> {
-                    fn drop(&mut self) {
-                        if let Some(p) = self.0.take() {
-                            // SAFETY: Uniquely owned partial leaf.
-                            unsafe {
-                                LeafNode::dealloc(p);
-                            }
-                        }
-                    }
-                }
-
-                let mut guard = LeafAllocGuard(Some(dst_ptr));
+                let mut guard = LeafDeallocGuard(Some(dst_ptr));
                 // SAFETY: `src_ptr` is valid for shared reads.
                 let len = unsafe { LeafNode::len(src_ptr) };
                 for i in 0..len {
@@ -531,41 +529,12 @@ impl<K, V> NodePtr<K, V> {
                 };
                 let dst_ptr = BranchNode::alloc::<K, V>(height);
 
-                struct BranchCloneGuard<K, V> {
-                    branch: Option<BranchPtr<K, V>>,
-                    cloned_children: usize,
-                    height: u16,
-                }
-                impl<K, V> Drop for BranchCloneGuard<K, V> {
-                    fn drop(&mut self) {
-                        if let Some(b_ptr) = self.branch.take() {
-                            for i in 0..self.cloned_children {
-                                // SAFETY: `0..cloned_children` are initialized uniquely owned subtrees.
-                                let child = unsafe {
-                                    let raw = *b_ptr.children_ptr().add(i);
-                                    if self.height == 1 {
-                                        NodePtr::Leaf(LeafPtr::<K, V>::from_erased(raw))
-                                    } else {
-                                        NodePtr::Branch(BranchPtr::<K, V>::from_erased(raw))
-                                    }
-                                };
-                                // SAFETY: Each child is uniquely owned.
-                                unsafe {
-                                    child.drop_subtree();
-                                }
-                            }
-                            // SAFETY: `b_ptr` is uniquely owned; `dealloc` frees its cloned keys.
-                            unsafe {
-                                BranchNode::dealloc(b_ptr);
-                            }
-                        }
-                    }
-                }
-
-                let mut guard = BranchCloneGuard {
-                    branch: Some(dst_ptr),
-                    cloned_children: 0,
-                    height,
+                // Declared first so it drops LAST if unwinding after a partial clone.
+                let mut free_branch = BranchDeallocGuard(Some(dst_ptr));
+                let mut cloned_children = ChildRangeDrop::<K, V, true> {
+                    branch: dst_ptr,
+                    next: 0,
+                    end: 0,
                 };
 
                 // Clone separator keys first.
@@ -589,10 +558,11 @@ impl<K, V> NodePtr<K, V> {
                     unsafe {
                         dst_ptr.children_ptr().add(i).write(cloned_child.to_erased());
                     }
-                    guard.cloned_children = i + 1;
+                    cloned_children.end = i + 1;
                 }
 
-                guard.branch.take();
+                cloned_children.next = cloned_children.end;
+                free_branch.0 = None;
                 NodePtr::Branch(dst_ptr)
             }
         }
