@@ -331,30 +331,14 @@ impl Drop for BlockDeallocGuard {
     }
 }
 
-/// Drops a uniquely owned `LeafNode` (initialized entries + block) unless disarmed.
-struct LeafDeallocGuard<K, V>(Option<LeafPtr<K, V>>);
-
-impl<K, V> Drop for LeafDeallocGuard<K, V> {
-    fn drop(&mut self) {
-        if let Some(ptr) = self.0.take() {
-            // SAFETY: Caller transferred unique ownership of `ptr`.
-            unsafe {
-                LeafNode::dealloc(ptr);
-            }
-        }
-    }
-}
-
-/// Drops a uniquely owned `BranchNode` (separator keys + block) unless disarmed.
-struct BranchDeallocGuard<K, V>(Option<BranchPtr<K, V>>);
+/// Drops a uniquely owned `BranchNode` (separator keys + block) on scope exit.
+struct BranchDeallocGuard<K, V>(BranchPtr<K, V>);
 
 impl<K, V> Drop for BranchDeallocGuard<K, V> {
     fn drop(&mut self) {
-        if let Some(ptr) = self.0.take() {
-            // SAFETY: Caller transferred unique ownership of `ptr`.
-            unsafe {
-                BranchNode::dealloc(ptr);
-            }
+        // SAFETY: Caller transferred unique ownership of `self.0`.
+        unsafe {
+            BranchNode::dealloc(self.0);
         }
     }
 }
@@ -421,7 +405,7 @@ impl<K, V> NodePtr<K, V> {
             NodePtr::Leaf(leaf) => unsafe { LeafNode::dealloc(leaf) },
             NodePtr::Branch(branch) => {
                 // Declared first so it drops LAST — after `children` finishes draining.
-                let _free_branch = BranchDeallocGuard(Some(branch));
+                let _free_branch = BranchDeallocGuard(branch);
                 // SAFETY: `branch` is valid and uniquely owned.
                 let end = unsafe { BranchNode::len(branch) + 1 };
                 let mut children = ChildRangeDrop {
@@ -445,7 +429,7 @@ impl<K, V> NodePtr<K, V> {
             return;
         };
         // Declared first so it drops LAST — after `children` finishes draining.
-        let _free_branch = BranchDeallocGuard(Some(branch));
+        let _free_branch = BranchDeallocGuard(branch);
         // SAFETY: `branch` is valid and uniquely owned.
         if unsafe { BranchNode::height(branch) } > 1 {
             // SAFETY: `branch` is valid and uniquely owned.
@@ -457,104 +441,6 @@ impl<K, V> NodePtr<K, V> {
                 drop_child: Self::free_branches_only,
             };
             children.drain();
-        }
-    }
-
-    /// Deep-clones the subtree rooted at `self` without requiring `K: Ord`, linking cloned
-    /// `LeafNode`s in left-to-right order and updating `first_leaf` / `last_leaf` (panic-safe).
-    ///
-    /// # Safety
-    /// `self` must be a valid root of a tree accessible for shared reads.
-    pub(crate) unsafe fn clone_subtree(
-        self,
-        first_leaf: &mut Option<LeafPtr<K, V>>,
-        last_leaf: &mut Option<LeafPtr<K, V>>,
-    ) -> NodePtr<K, V>
-    where
-        K: Clone,
-        V: Clone,
-    {
-        match self {
-            NodePtr::Leaf(src_ptr) => {
-                let dst_ptr = LeafNode::alloc::<K, V>();
-                let mut guard = LeafDeallocGuard(Some(dst_ptr));
-                // SAFETY: `src_ptr` is valid for shared reads.
-                let len = unsafe { LeafNode::len(src_ptr) };
-                for i in 0..len {
-                    // SAFETY: `i < len`, `src_ptr` valid for shared reads.
-                    let (k, v) = unsafe {
-                        (
-                            (*src_ptr.keys_ptr().add(i)).clone(),
-                            (*src_ptr.vals_ptr().add(i)).clone(),
-                        )
-                    };
-                    // SAFETY: `dst_ptr` is uniquely owned and `i < LeafSpec::CAP`.
-                    unsafe {
-                        dst_ptr.keys_ptr().add(i).write(k);
-                        dst_ptr.vals_ptr().add(i).write(v);
-                        (*dst_ptr.hdr_ptr()).len = (i + 1) as u16;
-                    }
-                }
-
-                let dst_ptr = guard.0.take().unwrap();
-                if let Some(prev_ptr) = *last_leaf {
-                    // SAFETY: `prev_ptr` and `dst_ptr` are distinct newly-cloned leaves.
-                    unsafe {
-                        (*prev_ptr.hdr_ptr()).next = Some(dst_ptr);
-                        (*dst_ptr.hdr_ptr()).prev = Some(prev_ptr);
-                    }
-                } else {
-                    *first_leaf = Some(dst_ptr);
-                }
-                *last_leaf = Some(dst_ptr);
-
-                NodePtr::Leaf(dst_ptr)
-            }
-            NodePtr::Branch(src_ptr) => {
-                // SAFETY: `src_ptr` is valid for shared reads.
-                let (len, height) = unsafe {
-                    let h = &*src_ptr.hdr_ptr();
-                    (h.len as usize, h.height)
-                };
-                let dst_ptr = BranchNode::alloc::<K, V>(height);
-
-                // Declared first so it drops LAST if unwinding after a partial clone.
-                let mut free_branch = BranchDeallocGuard(Some(dst_ptr));
-                let mut cloned_children = ChildRangeDrop {
-                    branch: dst_ptr,
-                    next: 0,
-                    end: 0,
-                    drop_child: Self::drop_subtree,
-                };
-
-                // Clone separator keys first.
-                for i in 0..len {
-                    // SAFETY: `i < len`, `src_ptr` valid for shared reads.
-                    let kc = unsafe { (*src_ptr.keys_ptr().add(i)).clone() };
-                    // SAFETY: `dst_ptr` is uniquely owned and `i < BranchSpec::CAP`.
-                    unsafe {
-                        dst_ptr.keys_ptr().add(i).write(kc);
-                        (*dst_ptr.hdr_ptr()).len = (i + 1) as u16;
-                    }
-                }
-
-                // Clone children left-to-right so leaf links are established in sorted order.
-                for i in 0..=len {
-                    // SAFETY: `src_ptr` is valid for shared reads.
-                    let src_child = unsafe { BranchNode::child_at(src_ptr, i) };
-                    // SAFETY: `src_child` is valid for shared reads.
-                    let cloned_child = unsafe { src_child.clone_subtree(first_leaf, last_leaf) };
-                    // SAFETY: `dst_ptr` and `cloned_child` are uniquely owned.
-                    unsafe {
-                        dst_ptr.children_ptr().add(i).write(cloned_child.to_erased());
-                    }
-                    cloned_children.end = i + 1;
-                }
-
-                cloned_children.next = cloned_children.end;
-                free_branch.0 = None;
-                NodePtr::Branch(dst_ptr)
-            }
         }
     }
 }

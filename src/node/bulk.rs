@@ -758,40 +758,28 @@ impl<K, V> BulkBuilder<K, V> {
         }
     }
 
-    /// Attempts to push `(key, value)` assuming ascending order.
+    /// Appends `(key, value)` assuming `key` is strictly greater than every previously pushed key.
     ///
-    /// - If `key > last_key`: appends in $O(1)$ amortized and returns `Ok(())`.
-    /// - If `key == last_key`: overwrites the last value in place and returns `Ok(())`.
-    /// - If `key < last_key`: returns `Err((key, value))` without mutating the builder,
-    ///   signaling the caller to call `finish()` and fall back to normal `insert()`.
+    /// Does not require `K: Ord` (used by `Clone` when streaming from an already-sorted leaf chain).
     #[inline]
-    pub(crate) fn try_push_sorted(&mut self, key: K, value: V) -> Result<(), (K, V)>
+    pub(crate) fn push_ascending(&mut self, key: K, value: V)
     where
-        K: Ord + Clone,
+        K: Clone,
     {
         let Some(last_leaf) = self.storage.last_leaf else {
             self.storage.insert_first_entry(key, value);
-            return Ok(());
+            return;
         };
 
         // SAFETY: `last_leaf` is a valid non-empty leaf in `self.storage`.
         unsafe {
             let len = LeafNode::len(last_leaf);
-            match key.cmp(LeafNode::key_at(last_leaf, len - 1)) {
-                Ordering::Less => return Err((key, value)),
-                Ordering::Equal => {
-                    LeafNode::replace_val(last_leaf, len - 1, value);
-                    return Ok(());
-                }
-                Ordering::Greater => {}
-            }
-
             if len < leaf_cap::<K, V>() {
                 last_leaf.keys_ptr().add(len).write(key);
                 last_leaf.vals_ptr().add(len).write(value);
                 (*last_leaf.hdr_ptr()).len = (len + 1) as u16;
                 self.storage.len += 1;
-                return Ok(());
+                return;
             }
 
             // Current leaf is full: allocate a fresh rightmost leaf and append to right spine.
@@ -809,7 +797,34 @@ impl<K, V> BulkBuilder<K, V> {
 
             self.append_right_child(1, NodePtr::Leaf(last_leaf), sep, NodePtr::Leaf(new_leaf));
         }
+    }
 
+    /// Attempts to push `(key, value)` assuming ascending order.
+    ///
+    /// - If `key > last_key`: appends in $O(1)$ amortized and returns `Ok(())`.
+    /// - If `key == last_key`: overwrites the last value in place and returns `Ok(())`.
+    /// - If `key < last_key`: returns `Err((key, value))` without mutating the builder,
+    ///   signaling the caller to call `finish()` and fall back to normal `insert()`.
+    #[inline]
+    pub(crate) fn try_push_sorted(&mut self, key: K, value: V) -> Result<(), (K, V)>
+    where
+        K: Ord + Clone,
+    {
+        if let Some(last_leaf) = self.storage.last_leaf {
+            // SAFETY: `last_leaf` is a valid non-empty leaf in `self.storage`.
+            unsafe {
+                let len = LeafNode::len(last_leaf);
+                match key.cmp(LeafNode::key_at(last_leaf, len - 1)) {
+                    Ordering::Less => return Err((key, value)),
+                    Ordering::Equal => {
+                        LeafNode::replace_val(last_leaf, len - 1, value);
+                        return Ok(());
+                    }
+                    Ordering::Greater => {}
+                }
+            }
+        }
+        self.push_ascending(key, value);
         Ok(())
     }
 

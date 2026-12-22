@@ -266,28 +266,11 @@ impl<K, V> TreeStorage<K, V> {
 
 impl<K: Clone, V: Clone> Clone for TreeStorage<K, V> {
     fn clone(&self) -> Self {
-        let Some(root) = self.root else {
-            return Self::new();
-        };
-        let mut first_leaf = None;
-        let mut last_leaf = None;
-        // SAFETY: `root` is a valid tree owned by `self` for shared reads.
-        let cloned_root = unsafe { root.clone_subtree(&mut first_leaf, &mut last_leaf) };
-        Self::from_parts(Some(cloned_root), first_leaf, last_leaf, self.len, self.height)
-    }
-
-    fn clone_from(&mut self, source: &Self) {
-        self.clear();
-        if let Some(root) = source.root {
-            let mut first_leaf = None;
-            let mut last_leaf = None;
-            // SAFETY: `root` is a valid tree owned by `source` for shared reads.
-            let cloned_root = unsafe { root.clone_subtree(&mut first_leaf, &mut last_leaf) };
-            self.root = Some(cloned_root);
-            self.first_leaf = first_leaf;
-            self.last_leaf = last_leaf;
-            self.len = source.len;
-            self.height = source.height;
+        let mut builder = BulkBuilder::new();
+        let mut cursor = self.full_cursor();
+        while let Some((k, v)) = cursor.next_front() {
+            builder.push_ascending(k.clone(), v.clone());
         }
+        builder.finish()
     }
 }
