@@ -9,7 +9,7 @@ pub(crate) mod handles;
 mod mutate;
 mod raw;
 
-pub(crate) use bulk::{BulkBuilder, join_trees, split_off_storage};
+pub(crate) use bulk::BulkBuilder;
 
 pub(crate) use cursor::{LeafCursor, LeafCursorMut, OwnedLeafCursor};
 pub(crate) use handles::{LeafMut, LeafRef, NodeRef};

@@ -7,7 +7,7 @@ use core::iter::FusedIterator;
 use core::ops::{Bound, RangeBounds};
 
 use crate::map::BPlusTreeMap;
-use crate::node::{BulkBuilder, LeafMut, join_trees, split_off_storage};
+use crate::node::{BulkBuilder, LeafMut};
 use crate::range::{resolve_start_bound, validate_range_bounds};
 
 /// An iterator produced by calling [`BPlusTreeMap::extract_if`].
@@ -141,9 +141,8 @@ impl<K, V> BPlusTreeMap<K, V> {
         K: Borrow<Q> + Ord + Clone,
         Q: Ord + ?Sized,
     {
-        let right_storage = split_off_storage(&mut self.storage, key);
         Self {
-            storage: right_storage,
+            storage: self.storage.split_off(key),
         }
     }
 
@@ -152,8 +151,9 @@ impl<K, V> BPlusTreeMap<K, V> {
     /// If a key from `other` is already present in `self`, the respective value from `self`
     /// will be overwritten with the respective value from `other`.
     ///
-    /// Uses $O(\log N)$ structural `join_trees` when key ranges are disjoint, direct insertion
-    /// when `other` is tiny relative to `self`, and an $O(N + M)$ streaming sorted merge otherwise.
+    /// Uses $O(\log N)$ structural [`TreeStorage::join`] when key ranges are disjoint, direct
+    /// insertion when `other` is tiny relative to `self`, and an $O(N + M)$ streaming sorted
+    /// merge otherwise.
     pub fn append(&mut self, other: &mut Self)
     where
         K: Ord + Clone,
@@ -174,7 +174,7 @@ impl<K, V> BPlusTreeMap<K, V> {
         if self_last_lt_other_first {
             let left = core::mem::take(self).storage;
             let right = core::mem::take(other).storage;
-            self.storage = join_trees(left, right);
+            self.storage = left.join(right);
             return;
         }
 
@@ -185,7 +185,7 @@ impl<K, V> BPlusTreeMap<K, V> {
         if other_last_lt_self_first {
             let left = core::mem::take(other).storage;
             let right = core::mem::take(self).storage;
-            self.storage = join_trees(left, right);
+            self.storage = left.join(right);
             return;
         }
 
@@ -208,13 +208,13 @@ impl<K, V> BPlusTreeMap<K, V> {
                 (Some((ka, _)), Some((kb, _))) => ka.cmp(kb),
                 (Some(_), None) => {
                     for (k, v) in iter_a {
-                        let _ = builder.try_push_sorted(k, v);
+                        builder.push_ascending(k, v);
                     }
                     break;
                 }
                 (None, Some(_)) => {
                     for (k, v) in iter_b {
-                        let _ = builder.try_push_sorted(k, v);
+                        builder.push_ascending(k, v);
                     }
                     break;
                 }
@@ -224,17 +224,17 @@ impl<K, V> BPlusTreeMap<K, V> {
             match ord {
                 Ordering::Less => {
                     let (k, v) = iter_a.next().unwrap();
-                    let _ = builder.try_push_sorted(k, v);
+                    builder.push_ascending(k, v);
                 }
                 Ordering::Greater => {
                     let (k, v) = iter_b.next().unwrap();
-                    let _ = builder.try_push_sorted(k, v);
+                    builder.push_ascending(k, v);
                 }
                 Ordering::Equal => {
                     // Match `std::collections::BTreeMap::append`: keep `self`'s key, `other`'s value.
                     let (k_self, _v_self) = iter_a.next().unwrap();
                     let (_k_other, v_other) = iter_b.next().unwrap();
-                    let _ = builder.try_push_sorted(k_self, v_other);
+                    builder.push_ascending(k_self, v_other);
                 }
             }
         }

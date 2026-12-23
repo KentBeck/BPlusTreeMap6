@@ -476,17 +476,86 @@ fn join_trees_with_sep<K: Clone, V>(
     }
 }
 
-/// Joins two non-empty, key-disjoint B+ trees (`all keys in left < all keys in right`) in
-/// $O(\log N)$ time.
-///
-/// Allows either input tree's root node to be underfull (`len >= 1`, possibly `< min`), as long
-/// as every non-root node in both trees satisfies `>= min`. The returned tree is guaranteed to
-/// satisfy all B+ tree invariants.
-pub(crate) fn join_trees<K: Clone, V>(
-    left: TreeStorage<K, V>,
-    right: TreeStorage<K, V>,
-) -> TreeStorage<K, V> {
-    join_trees_with_sep(left, None, right)
+impl<K, V> TreeStorage<K, V> {
+    /// Joins two non-empty, key-disjoint B+ trees (`all keys in self < all keys in right`) in
+    /// $O(\log N)$ time.
+    ///
+    /// Allows either input tree's root node to be underfull (`len >= 1`, possibly `< min`), as long
+    /// as every non-root node in both trees satisfies `>= min`. The returned tree is guaranteed to
+    /// satisfy all B+ tree invariants.
+    pub(crate) fn join(self, right: Self) -> Self
+    where
+        K: Clone,
+    {
+        join_trees_with_sep(self, None, right)
+    }
+
+    /// Splits `self` at `key` in $O(\log N)$ structural work (+ leaf-chain count for `len`),
+    /// leaving all keys `< key` in `self` and returning a new `TreeStorage` with all keys `>= key`.
+    pub(crate) fn split_off<Q>(&mut self, key: &Q) -> Self
+    where
+        K: Borrow<Q> + Ord + Clone,
+        Q: Ord + ?Sized,
+    {
+        let Some(root) = self.root else {
+            return TreeStorage::new();
+        };
+
+        // Fast paths when `key` falls outside `[first, last]`.
+        // SAFETY: `first_leaf` and `last_leaf` are valid non-empty leaves.
+        unsafe {
+            let first = self.first_leaf.unwrap();
+            if LeafNode::key_at(first, 0).borrow().cmp(key) != Ordering::Less {
+                return core::mem::replace(self, TreeStorage::new());
+            }
+            let last = self.last_leaf.unwrap();
+            let last_len = LeafNode::len(last);
+            if LeafNode::key_at(last, last_len - 1).borrow().cmp(key) == Ordering::Less {
+                return TreeStorage::new();
+            }
+        }
+
+        let total_len = self.len;
+        let height = self.height;
+        let disarmed = Cell::new(false);
+
+        struct StorageDisarmGuard<'a, K, V> {
+            storage: &'a mut TreeStorage<K, V>,
+            disarmed: &'a Cell<bool>,
+        }
+        impl<K, V> Drop for StorageDisarmGuard<'_, K, V> {
+            fn drop(&mut self) {
+                if self.disarmed.get() {
+                    self.storage.root = None;
+                    self.storage.first_leaf = None;
+                    self.storage.last_leaf = None;
+                    self.storage.len = 0;
+                    self.storage.height = 0;
+                }
+            }
+        }
+
+        let (mut left_acc, mut right_acc) = {
+            let guard = StorageDisarmGuard {
+                storage: self,
+                disarmed: &disarmed,
+            };
+            // SAFETY: `root` is the unique root of `self` at `height`.
+            let res = unsafe { split_off_node(root, height, key, guard.disarmed) };
+            drop(guard);
+            res
+        };
+
+        // Count exact element count in `right_acc` via its leaf chain (~2k hops for 50k items)
+        // and derive `left_acc.len = total_len - right_len`.
+        // SAFETY: `right_acc` is a valid tree with a null-terminated leaf chain.
+        let right_len = unsafe { count_leaf_chain(right_acc.first_leaf) };
+        right_acc.len = right_len;
+        left_acc.len = total_len - right_len;
+
+        *self = left_acc;
+        right_acc
+    }
 }
 
 /// Wraps a detached subtree (`root` at `height`) into a `TreeStorage` with detached leaf edges.
@@ -665,76 +734,6 @@ where
             (left_res, right_res)
         }
     }
-}
-
-/// Splits `storage` at `key` in $O(\log N)$ structural work (+ leaf-chain count for `len`),
-/// leaving all keys `< key` in `storage` and returning a new `TreeStorage` with all keys `>= key`.
-pub(crate) fn split_off_storage<K, Q, V>(
-    storage: &mut TreeStorage<K, V>,
-    key: &Q,
-) -> TreeStorage<K, V>
-where
-    K: Borrow<Q> + Ord + Clone,
-    Q: Ord + ?Sized,
-{
-    let Some(root) = storage.root else {
-        return TreeStorage::new();
-    };
-
-    // Fast paths when `key` falls outside `[first, last]`.
-    // SAFETY: `first_leaf` and `last_leaf` are valid non-empty leaves.
-    unsafe {
-        let first = storage.first_leaf.unwrap();
-        if LeafNode::key_at(first, 0).borrow().cmp(key) != Ordering::Less {
-            return core::mem::replace(storage, TreeStorage::new());
-        }
-        let last = storage.last_leaf.unwrap();
-        let last_len = LeafNode::len(last);
-        if LeafNode::key_at(last, last_len - 1).borrow().cmp(key) == Ordering::Less {
-            return TreeStorage::new();
-        }
-    }
-
-    let total_len = storage.len;
-    let height = storage.height;
-    let disarmed = Cell::new(false);
-
-    struct StorageDisarmGuard<'a, K, V> {
-        storage: &'a mut TreeStorage<K, V>,
-        disarmed: &'a Cell<bool>,
-    }
-    impl<K, V> Drop for StorageDisarmGuard<'_, K, V> {
-        fn drop(&mut self) {
-            if self.disarmed.get() {
-                self.storage.root = None;
-                self.storage.first_leaf = None;
-                self.storage.last_leaf = None;
-                self.storage.len = 0;
-                self.storage.height = 0;
-            }
-        }
-    }
-
-    let (mut left_acc, mut right_acc) = {
-        let guard = StorageDisarmGuard {
-            storage,
-            disarmed: &disarmed,
-        };
-        // SAFETY: `root` is the unique root of `storage` at `height`.
-        let res = unsafe { split_off_node(root, height, key, guard.disarmed) };
-        drop(guard);
-        res
-    };
-
-    // Count exact element count in `right_acc` via its leaf chain (~2k hops for 50k items)
-    // and derive `left_acc.len = total_len - right_len`.
-    // SAFETY: `right_acc` is a valid tree with a null-terminated leaf chain.
-    let right_len = unsafe { count_leaf_chain(right_acc.first_leaf) };
-    right_acc.len = right_len;
-    left_acc.len = total_len - right_len;
-
-    *storage = left_acc;
-    right_acc
 }
 
 /// Streaming $O(N)$ bottom-up bulk builder for ascending `(K, V)` sequences.
