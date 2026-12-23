@@ -64,15 +64,7 @@ where
             };
 
             if should_extract {
-                let (kv, next_pos) = match leaf.try_remove_no_underflow(idx) {
-                    Ok(res) => res,
-                    Err(leaf) => {
-                        let target = leaf.key_at(idx).clone();
-                        leaf.into_storage()
-                            .remove_with_next(|k| k.cmp(&target))
-                            .expect("extract_if target exists")
-                    }
-                };
+                let (kv, next_pos) = leaf.remove_with_next(idx);
                 self.curr = next_pos;
                 return Some(kv);
             } else {

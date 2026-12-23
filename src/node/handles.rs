@@ -1,6 +1,7 @@
 //! Safe, zero-cost lifetime-bound node handles (`LeafRef`, `BranchRef`, `NodeRef`, `LeafMut`)
 //! encapsulating all raw pointer dereferences.
 
+use core::cmp::Ordering;
 use core::marker::PhantomData;
 
 use super::TreeStorage;
@@ -178,6 +179,14 @@ pub(crate) struct LeafMut<'a, K, V> {
     ptr: LeafPtr<K, V>,
 }
 
+/// Strategy for re-locating an `OccupiedEntry` during recursive removal if its leaf underflows,
+/// preserving `std::collections::btree_map::OccupiedEntry::remove` without a `K: Ord` bound.
+pub(crate) enum RemoveMode<K> {
+    First,
+    Last,
+    ByCmp(fn(&K, &K) -> Ordering),
+}
+
 /// Successful in-place removal result: removed `(K, V)` and immediate successor slot if any.
 pub(crate) type RemovedInPlace<'a, K, V> = ((K, V), Option<(LeafMut<'a, K, V>, usize)>);
 
@@ -242,12 +251,6 @@ impl<'a, K, V> LeafMut<'a, K, V> {
         }
     }
 
-    /// Releases this leaf handle and returns the underlying `&'a mut TreeStorage`.
-    #[inline]
-    pub(crate) fn into_storage(self) -> &'a mut TreeStorage<K, V> {
-        self.storage
-    }
-
     /// Inserts a vacant `(key, value)` at `idx`: O(1) in-place when this leaf has room,
     /// or recursive top-down split propagation through `self.storage` when full.
     #[inline]
@@ -268,15 +271,51 @@ impl<'a, K, V> LeafMut<'a, K, V> {
         }
     }
 
+    /// Removes the entry at `idx`: O(1) in-place when this leaf will not underflow, or recursive
+    /// rebalancing via `mode` on underflow (used by `OccupiedEntry::remove_entry`).
+    pub(crate) fn remove_entry(self, idx: usize, mode: RemoveMode<K>) -> (K, V)
+    where
+        K: Clone,
+    {
+        match self.try_remove_no_underflow(idx) {
+            Ok((kv, _)) => kv,
+            Err(leaf) => match mode {
+                RemoveMode::First => leaf.storage.pop_first().expect("occupied entry exists"),
+                RemoveMode::Last => leaf.storage.pop_last().expect("occupied entry exists"),
+                RemoveMode::ByCmp(cmp) => {
+                    let target = leaf.key_at(idx).clone();
+                    leaf.storage
+                        .remove_by_cmp(|k| cmp(k, &target))
+                        .expect("occupied entry exists")
+                }
+            },
+        }
+    }
+
+    /// Removes the entry at `idx` and returns both `(K, V)` and the immediate successor slot:
+    /// O(1) in-place when this leaf will not underflow, or recursive rebalancing on underflow
+    /// (used by `ExtractIf::next`).
+    pub(crate) fn remove_with_next(self, idx: usize) -> RemovedInPlace<'a, K, V>
+    where
+        K: Ord + Clone,
+    {
+        match self.try_remove_no_underflow(idx) {
+            Ok(res) => res,
+            Err(leaf) => {
+                let target = leaf.key_at(idx).clone();
+                leaf.storage
+                    .remove_with_next(|k| k.cmp(&target))
+                    .expect("extract_if target exists")
+            }
+        }
+    }
+
     /// Removes the entry at `idx` in O(1) without touching any ancestors when doing so cannot
     /// underflow a non-root leaf (`height == 0` or `len > leaf_min`).
     ///
     /// Returns `Ok((kv, successor_slot))` if removed in place, or `Err(self)` untouched if
     /// removing would underflow a non-root leaf and requires a recursive rebalance.
-    pub(crate) fn try_remove_no_underflow(
-        self,
-        idx: usize,
-    ) -> Result<RemovedInPlace<'a, K, V>, Self> {
+    fn try_remove_no_underflow(self, idx: usize) -> Result<RemovedInPlace<'a, K, V>, Self> {
         let len = self.len();
         if self.storage.height > 0 && len <= leaf_min::<K, V>() {
             return Err(self);

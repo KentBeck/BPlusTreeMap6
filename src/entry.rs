@@ -1,10 +1,9 @@
 //! Safe Entry API (`Entry`, `OccupiedEntry`, `VacantEntry`) matching [`std::collections::btree_map`].
 
-use core::cmp::Ordering;
 use core::fmt;
 
 use crate::map::BPlusTreeMap;
-use crate::node::{LeafMut, TreeStorage};
+use crate::node::{LeafMut, RemoveMode, TreeStorage};
 use crate::search::search_leaf_in;
 
 /// A view into a single entry in a map, which may either be vacant or occupied.
@@ -24,14 +23,6 @@ enum VacantTarget<'a, K, V> {
 pub struct VacantEntry<'a, K, V> {
     key: K,
     target: VacantTarget<'a, K, V>,
-}
-
-/// Strategy for re-locating an `OccupiedEntry` during recursive removal if its leaf underflows,
-/// preserving `std::collections::btree_map::OccupiedEntry::remove` without a `K: Ord` bound.
-enum RemoveMode<K> {
-    First,
-    Last,
-    ByCmp(fn(&K, &K) -> Ordering),
 }
 
 /// A view into an occupied entry in a [`BPlusTreeMap`].
@@ -221,19 +212,7 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
     where
         K: Clone,
     {
-        match self.leaf.try_remove_no_underflow(self.idx) {
-            Ok((kv, _)) => kv,
-            Err(leaf) => match self.mode {
-                RemoveMode::First => leaf.into_storage().pop_first().expect("occupied entry exists"),
-                RemoveMode::Last => leaf.into_storage().pop_last().expect("occupied entry exists"),
-                RemoveMode::ByCmp(cmp) => {
-                    let target = leaf.key_at(self.idx).clone();
-                    leaf.into_storage()
-                        .remove_by_cmp(|k| cmp(k, &target))
-                        .expect("occupied entry exists")
-                }
-            },
-        }
+        self.leaf.remove_entry(self.idx, self.mode)
     }
 
     /// Gets a reference to the value in the entry.

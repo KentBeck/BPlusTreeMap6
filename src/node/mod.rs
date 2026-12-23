@@ -12,7 +12,7 @@ mod raw;
 pub(crate) use bulk::BulkBuilder;
 
 pub(crate) use cursor::{LeafCursor, LeafCursorMut, OwnedLeafCursor};
-pub(crate) use handles::{LeafMut, LeafRef, NodeRef};
+pub(crate) use handles::{LeafMut, LeafRef, NodeRef, RemoveMode};
 pub(crate) use raw::{branch_cap, branch_min, leaf_cap, leaf_min};
 
 use raw::{BranchNode, BranchPtr, LeafNode, LeafPtr, NodePtr};
@@ -209,14 +209,16 @@ impl<K, V> TreeStorage<K, V> {
         LeafCursorMut::from_storage(self)
     }
 
-    /// Constructs a shared cursor from resolved `(front_leaf, front_idx, back_leaf, back_idx)`.
+    /// Resolves range endpoints with a read-only closure and constructs a shared cursor.
     #[inline]
-    pub(crate) fn cursor_from_refs<'a>(
-        &'a self,
-        front: (LeafRef<'a, K, V>, usize),
-        back: (LeafRef<'a, K, V>, usize),
-    ) -> LeafCursor<'a, K, V> {
-        LeafCursor::from_endpoints(front.0.as_raw(), front.1, back.0.as_raw(), back.1)
+    pub(crate) fn cursor_with<'a, F>(&'a self, resolve: F) -> LeafCursor<'a, K, V>
+    where
+        F: FnOnce(&'a TreeStorage<K, V>) -> Option<(LeafRef<'a, K, V>, usize, LeafRef<'a, K, V>, usize)>,
+    {
+        match resolve(self) {
+            Some((fl, fi, bl, bi)) => LeafCursor::from_endpoints(fl.as_raw(), fi, bl.as_raw(), bi),
+            None => LeafCursor::empty(),
+        }
     }
 
     /// Resolves range endpoints with a read-only closure and constructs a mutable cursor.

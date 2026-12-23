@@ -129,11 +129,11 @@ impl<K, V> BPlusTreeMap<K, V> {
         K: Borrow<T> + Ord,
         R: RangeBounds<T>,
     {
-        let cursor = match resolve_range_endpoints(&self.storage, &range) {
-            Some((fl, fi, bl, bi)) => self.storage.cursor_from_refs((fl, fi), (bl, bi)),
-            None => LeafCursor::empty(),
-        };
-        Range { cursor }
+        Range {
+            cursor: self
+                .storage
+                .cursor_with(|s| resolve_range_endpoints(s, &range)),
+        }
     }
 
     /// Constructs a mutable double-ended iterator over a sub-range of elements in the map.
@@ -143,10 +143,11 @@ impl<K, V> BPlusTreeMap<K, V> {
         K: Borrow<T> + Ord,
         R: RangeBounds<T>,
     {
-        let cursor = self
-            .storage
-            .cursor_mut_with(|s| resolve_range_endpoints(s, &range));
-        RangeMut { cursor }
+        RangeMut {
+            cursor: self
+                .storage
+                .cursor_mut_with(|s| resolve_range_endpoints(s, &range)),
+        }
     }
 }
 
