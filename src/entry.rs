@@ -3,11 +3,8 @@
 use core::cmp::Ordering;
 use core::fmt;
 
-use crate::insert::insert_into_leaf;
 use crate::map::BPlusTreeMap;
-use crate::node::{
-    LeafMut, TreeStorage, pop_first_storage, pop_last_storage, remove_storage_by_cmp,
-};
+use crate::node::{LeafMut, TreeStorage};
 use crate::search::search_leaf_in;
 
 /// A view into a single entry in a map, which may either be vacant or occupied.
@@ -200,7 +197,7 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
     {
         let (leaf, idx) = match self.target {
             VacantTarget::Empty(storage) => storage.insert_first_entry(self.key, value),
-            VacantTarget::Leaf(leaf, idx) => insert_into_leaf(leaf, idx, self.key, value),
+            VacantTarget::Leaf(leaf, idx) => leaf.insert_vacant(idx, self.key, value),
         };
         OccupiedEntry {
             leaf,
@@ -227,15 +224,12 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
         match self.leaf.try_remove_no_underflow(self.idx) {
             Ok((kv, _)) => kv,
             Err(leaf) => match self.mode {
-                RemoveMode::First => {
-                    pop_first_storage(leaf.into_storage()).expect("occupied entry exists")
-                }
-                RemoveMode::Last => {
-                    pop_last_storage(leaf.into_storage()).expect("occupied entry exists")
-                }
+                RemoveMode::First => leaf.into_storage().pop_first().expect("occupied entry exists"),
+                RemoveMode::Last => leaf.into_storage().pop_last().expect("occupied entry exists"),
                 RemoveMode::ByCmp(cmp) => {
                     let target = leaf.key_at(self.idx).clone();
-                    remove_storage_by_cmp(leaf.into_storage(), |k| cmp(k, &target))
+                    leaf.into_storage()
+                        .remove_by_cmp(|k| cmp(k, &target))
                         .expect("occupied entry exists")
                 }
             },

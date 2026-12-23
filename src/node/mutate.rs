@@ -26,58 +26,98 @@ enum InsertRes<K, V> {
     },
 }
 
-/// Inserts `(key, value)` recursively into `storage`, returning `Some(old_val)` if `key`
-/// already existed or `None` if a new entry was inserted.
-///
-/// Note on potential optimization: a flat non-recursive fast path for overwrites and non-full
-/// leaves speeds up cheap-compare/wide-leaf workloads (e.g. `u64` small maps and sequential
-/// inserts by ~10–25%), at the cost of a second root-to-leaf navigation on every split (which
-/// slows expensive-compare/narrow-leaf types like `String` by ~15%). Kept single-navigation
-/// recursive for simplicity.
-pub(crate) fn insert_storage<K: Ord + Clone, V>(
-    storage: &mut TreeStorage<K, V>,
-    key: K,
-    value: V,
-) -> Option<V> {
-    let Some(root) = storage.root else {
-        storage.insert_first_entry(key, value);
-        return None;
-    };
+impl<K, V> TreeStorage<K, V> {
+    /// Inserts `(key, value)` recursively into this tree, returning `Some(old_val)` if `key`
+    /// already existed or `None` if a new entry was inserted.
+    ///
+    /// Note on potential optimization: a flat non-recursive fast path for overwrites and non-full
+    /// leaves speeds up cheap-compare/wide-leaf workloads (e.g. `u64` small maps and sequential
+    /// inserts by ~10–25%), at the cost of a second root-to-leaf navigation on every split (which
+    /// slows expensive-compare/narrow-leaf types like `String` by ~15%). Kept single-navigation
+    /// recursive for simplicity.
+    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V>
+    where
+        K: Ord + Clone,
+    {
+        let Some(root) = self.root else {
+            self.insert_first_entry(key, value);
+            return None;
+        };
 
-    let height = storage.height;
-    // SAFETY: `root` is a valid tree of height `height` uniquely owned by `storage`.
-    match unsafe { insert_node(storage, root.to_erased(), height, key, value) } {
-        InsertRes::Replaced(old) => Some(old),
-        InsertRes::Inserted(_, _) => None,
-        InsertRes::Split { sep, right, .. } => {
-            grow_root(storage, root, sep, right);
-            None
+        let height = self.height;
+        // SAFETY: `root` is a valid tree of height `height` uniquely owned by `self`.
+        match unsafe { insert_node(self, root.to_erased(), height, key, value) } {
+            InsertRes::Replaced(old) => Some(old),
+            InsertRes::Inserted(_, _) => None,
+            InsertRes::Split { sep, right, .. } => {
+                grow_root(self, root, sep, right);
+                None
+            }
         }
     }
-}
 
-/// Inserts a key known to be vacant (e.g. from `VacantEntry::insert_entry` when the target
-/// leaf is full) recursively into `storage`, returning the final `(LeafMut, slot_idx)`.
-pub(crate) fn insert_vacant_storage<'a, K: Ord + Clone, V>(
-    storage: &'a mut TreeStorage<K, V>,
-    key: K,
-    value: V,
-) -> (LeafMut<'a, K, V>, usize) {
-    let Some(root) = storage.root else {
-        return storage.insert_first_entry(key, value);
-    };
+    /// Inserts a key known to be vacant (e.g. from `VacantEntry::insert_entry` when the target
+    /// leaf is full) recursively into this tree, returning the final `(LeafMut, slot_idx)`.
+    pub(crate) fn insert_vacant(&mut self, key: K, value: V) -> (LeafMut<'_, K, V>, usize)
+    where
+        K: Ord + Clone,
+    {
+        let Some(root) = self.root else {
+            return self.insert_first_entry(key, value);
+        };
 
-    let height = storage.height;
-    // SAFETY: `root` is a valid tree of height `height` uniquely owned by `storage`.
-    let (leaf, idx) = match unsafe { insert_node(storage, root.to_erased(), height, key, value) } {
-        InsertRes::Replaced(_) => unreachable!("insert_vacant_storage called with existing key"),
-        InsertRes::Inserted(leaf, idx) => (leaf, idx),
-        InsertRes::Split { sep, right, loc } => {
-            grow_root(storage, root, sep, right);
-            loc
-        }
-    };
-    (LeafMut::from_raw(storage, leaf), idx)
+        let height = self.height;
+        // SAFETY: `root` is a valid tree of height `height` uniquely owned by `self`.
+        let (leaf, idx) = match unsafe { insert_node(self, root.to_erased(), height, key, value) } {
+            InsertRes::Replaced(_) => unreachable!("insert_vacant called with existing key"),
+            InsertRes::Inserted(leaf, idx) => (leaf, idx),
+            InsertRes::Split { sep, right, loc } => {
+                grow_root(self, root, sep, right);
+                loc
+            }
+        };
+        (LeafMut::from_raw(self, leaf), idx)
+    }
+
+    /// Removes the entry matching `cmp` recursively from this tree, returning `(K, V)` if found.
+    pub(crate) fn remove_by_cmp<F: Fn(&K) -> Ordering>(&mut self, cmp: F) -> Option<(K, V)>
+    where
+        K: Clone,
+    {
+        remove_with_guide(self, &ByCmp(cmp)).map(|r| r.kv)
+    }
+
+    /// Removes the entry matching `cmp` recursively from this tree, returning both `(K, V)` and
+    /// the immediate post-rebalance successor slot if one exists.
+    pub(crate) fn remove_with_next<F: Fn(&K) -> Ordering>(
+        &mut self,
+        cmp: F,
+    ) -> Option<RemovedInPlace<'_, K, V>>
+    where
+        K: Clone,
+    {
+        let removed = remove_with_guide(self, &ByCmp(cmp))?;
+        let next = removed
+            .next
+            .map(|(ptr, idx)| (LeafMut::from_raw(self, ptr), idx));
+        Some((removed.kv, next))
+    }
+
+    /// Removes and returns the minimum `(K, V)` entry recursively from this tree.
+    pub(crate) fn pop_first(&mut self) -> Option<(K, V)>
+    where
+        K: Clone,
+    {
+        remove_with_guide(self, &FirstEntry).map(|r| r.kv)
+    }
+
+    /// Removes and returns the maximum `(K, V)` entry recursively from this tree.
+    pub(crate) fn pop_last(&mut self) -> Option<(K, V)>
+    where
+        K: Clone,
+    {
+        remove_with_guide(self, &LastEntry).map(|r| r.kv)
+    }
 }
 
 #[cold]
@@ -267,37 +307,6 @@ struct RemoveOutcome<K, V> {
     next: Option<RawLeafSlot<K, V>>,
     underflow: bool,
     removed_idx: usize,
-}
-
-/// Removes the entry matching `cmp` recursively from `storage`, returning `(K, V)` if found.
-pub(crate) fn remove_storage_by_cmp<K: Clone, V, F: Fn(&K) -> Ordering>(
-    storage: &mut TreeStorage<K, V>,
-    cmp: F,
-) -> Option<(K, V)> {
-    remove_with_guide(storage, &ByCmp(cmp)).map(|r| r.kv)
-}
-
-/// Removes the entry matching `cmp` recursively from `storage`, returning both `(K, V)` and
-/// the immediate post-rebalance successor slot if one exists.
-pub(crate) fn remove_with_next_storage<'a, K: Clone, V, F: Fn(&K) -> Ordering>(
-    storage: &'a mut TreeStorage<K, V>,
-    cmp: F,
-) -> Option<RemovedInPlace<'a, K, V>> {
-    let removed = remove_with_guide(storage, &ByCmp(cmp))?;
-    let next = removed
-        .next
-        .map(|(ptr, idx)| (LeafMut::from_raw(storage, ptr), idx));
-    Some((removed.kv, next))
-}
-
-/// Removes and returns the minimum `(K, V)` entry recursively from `storage`.
-pub(crate) fn pop_first_storage<K: Clone, V>(storage: &mut TreeStorage<K, V>) -> Option<(K, V)> {
-    remove_with_guide(storage, &FirstEntry).map(|r| r.kv)
-}
-
-/// Removes and returns the maximum `(K, V)` entry recursively from `storage`.
-pub(crate) fn pop_last_storage<K: Clone, V>(storage: &mut TreeStorage<K, V>) -> Option<(K, V)> {
-    remove_with_guide(storage, &LastEntry).map(|r| r.kv)
 }
 
 /// Shared recursive removal entry point for key lookup, `pop_first`, `pop_last`, and `ExtractIf`.

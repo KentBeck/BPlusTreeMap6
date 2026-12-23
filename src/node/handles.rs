@@ -194,12 +194,6 @@ impl<'a, K, V> LeafMut<'a, K, V> {
     }
 
     #[inline]
-    pub(crate) fn is_full(&self) -> bool {
-        // SAFETY: Exclusive access via `self.storage`.
-        unsafe { LeafNode::is_full(self.ptr) }
-    }
-
-    #[inline]
     pub(crate) fn key_at(&self, idx: usize) -> &K {
         // SAFETY: Exclusive access via `self.storage`.
         unsafe { LeafNode::key_at(self.ptr, idx) }
@@ -254,16 +248,24 @@ impl<'a, K, V> LeafMut<'a, K, V> {
         self.storage
     }
 
-    /// Inserts `(key, value)` at `idx` into a non-full `LeafNode`, returning `(self, idx)`.
+    /// Inserts a vacant `(key, value)` at `idx`: O(1) in-place when this leaf has room,
+    /// or recursive top-down split propagation through `self.storage` when full.
     #[inline]
-    pub(crate) fn insert_no_split(self, idx: usize, key: K, value: V) -> (Self, usize) {
-        debug_assert!(!self.is_full());
-        // SAFETY: Leaf has room and is exclusively accessible via `self.storage`.
-        unsafe {
-            LeafNode::insert_at(self.ptr, idx, key, value);
+    pub(crate) fn insert_vacant(self, idx: usize, key: K, value: V) -> (Self, usize)
+    where
+        K: Ord + Clone,
+    {
+        // SAFETY: Exclusive access via `self.storage`.
+        if !unsafe { LeafNode::is_full(self.ptr) } {
+            // SAFETY: Leaf has room and is exclusively accessible via `self.storage`.
+            unsafe {
+                LeafNode::insert_at(self.ptr, idx, key, value);
+            }
+            self.storage.len += 1;
+            (self, idx)
+        } else {
+            self.storage.insert_vacant(key, value)
         }
-        self.storage.len += 1;
-        (self, idx)
     }
 
     /// Removes the entry at `idx` in O(1) without touching any ancestors when doing so cannot

@@ -7,9 +7,7 @@ use core::iter::FusedIterator;
 use core::ops::{Bound, RangeBounds};
 
 use crate::map::BPlusTreeMap;
-use crate::node::{
-    BulkBuilder, LeafMut, join_trees, remove_with_next_storage, split_off_storage,
-};
+use crate::node::{BulkBuilder, LeafMut, join_trees, split_off_storage};
 use crate::range::{resolve_start_bound, validate_range_bounds};
 
 /// An iterator produced by calling [`BPlusTreeMap::extract_if`].
@@ -70,7 +68,8 @@ where
                     Ok(res) => res,
                     Err(leaf) => {
                         let target = leaf.key_at(idx).clone();
-                        remove_with_next_storage(leaf.into_storage(), |k| k.cmp(&target))
+                        leaf.into_storage()
+                            .remove_with_next(|k| k.cmp(&target))
                             .expect("extract_if target exists")
                     }
                 };

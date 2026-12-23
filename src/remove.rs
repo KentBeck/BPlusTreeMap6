@@ -4,7 +4,6 @@
 use core::borrow::Borrow;
 
 use crate::map::BPlusTreeMap;
-use crate::node::{pop_first_storage, pop_last_storage, remove_storage_by_cmp};
 
 /// Counts structural rebalancing work performed by removals on a [`BPlusTreeMap`].
 ///
@@ -57,7 +56,7 @@ impl<K, V> BPlusTreeMap<K, V> {
         K: Borrow<Q> + Ord + Clone,
         Q: Ord + ?Sized,
     {
-        remove_storage_by_cmp(&mut self.storage, |k| k.borrow().cmp(key))
+        self.storage.remove_by_cmp(|k| k.borrow().cmp(key))
     }
 
     /// Removes and returns the first element in the map.
@@ -66,7 +65,7 @@ impl<K, V> BPlusTreeMap<K, V> {
     where
         K: Clone,
     {
-        pop_first_storage(&mut self.storage)
+        self.storage.pop_first()
     }
 
     /// Removes and returns the last element in the map.
@@ -75,6 +74,6 @@ impl<K, V> BPlusTreeMap<K, V> {
     where
         K: Clone,
     {
-        pop_last_storage(&mut self.storage)
+        self.storage.pop_last()
     }
 }

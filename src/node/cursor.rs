@@ -343,76 +343,54 @@ impl<K, V> Default for OwnedLeafCursor<K, V> {
     }
 }
 
+/// Drains and deallocates a chain of uniquely owned leaves from `(curr, start)` through
+/// `(back, back_idx)`, resuming through unwind if dropping a key or value panics.
+struct LeafChainDrop<K, V> {
+    curr: Option<LeafPtr<K, V>>,
+    start: usize,
+    back: Option<LeafPtr<K, V>>,
+    back_idx: usize,
+}
+
+impl<K, V> LeafChainDrop<K, V> {
+    fn drain(&mut self) {
+        while let Some(leaf_ptr) = self.curr {
+            let start = self.start;
+            self.start = 0;
+            let is_back = Some(leaf_ptr) == self.back;
+            // SAFETY: `leaf_ptr` is uniquely owned and still allocated.
+            let (next, end) = unsafe {
+                if is_back {
+                    (None, self.back_idx)
+                } else {
+                    (LeafNode::next(leaf_ptr), LeafNode::len(leaf_ptr))
+                }
+            };
+            self.curr = next;
+            // SAFETY: `start..end` are the exact remaining initialized entries in `leaf_ptr`.
+            unsafe {
+                LeafNode::drop_range_and_dealloc(leaf_ptr, start, end);
+            }
+        }
+    }
+}
+
+impl<K, V> Drop for LeafChainDrop<K, V> {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
+
 impl<K, V> Drop for OwnedLeafCursor<K, V> {
     fn drop(&mut self) {
-        struct ChainGuard<K, V> {
-            curr: Option<LeafPtr<K, V>>,
-            back: Option<LeafPtr<K, V>>,
-            back_idx: usize,
-        }
-
-        impl<K, V> ChainGuard<K, V> {
-            fn drop_remaining(&mut self) {
-                while let Some(leaf_ptr) = self.curr {
-                    let is_back = Some(leaf_ptr) == self.back;
-                    // SAFETY: `leaf_ptr` is uniquely owned and still allocated.
-                    let (next, end) = unsafe {
-                        let next = if is_back {
-                            None
-                        } else {
-                            LeafNode::next(leaf_ptr)
-                        };
-                        let end = if is_back {
-                            self.back_idx
-                        } else {
-                            LeafNode::len(leaf_ptr)
-                        };
-                        (next, end)
-                    };
-                    self.curr = next;
-                    // SAFETY: `0..end` are the exact remaining initialized entries in `leaf_ptr`.
-                    unsafe {
-                        LeafNode::drop_range_and_dealloc(leaf_ptr, 0, end);
-                    }
-                }
-            }
-        }
-
-        impl<K, V> Drop for ChainGuard<K, V> {
-            fn drop(&mut self) {
-                self.drop_remaining();
-            }
-        }
-
-        let Some(first) = self.raw.front_leaf.take() else {
-            return;
-        };
-        let back = self.raw.back_leaf.take();
-        let first_start = self.raw.front_idx;
-        let back_idx = self.raw.back_idx;
         self.len = 0;
-
-        let is_single = Some(first) == back;
-        // SAFETY: `first` is uniquely owned by `self`.
-        let (second, first_end) = unsafe {
-            if is_single {
-                (None, back_idx)
-            } else {
-                (LeafNode::next(first), LeafNode::len(first))
-            }
+        let mut chain = LeafChainDrop {
+            curr: self.raw.front_leaf.take(),
+            start: self.raw.front_idx,
+            back: self.raw.back_leaf.take(),
+            back_idx: self.raw.back_idx,
         };
-
-        let mut rest_guard = ChainGuard {
-            curr: second,
-            back,
-            back_idx,
-        };
-
-        // SAFETY: `first_start..first_end` are the exact remaining initialized entries in `first`.
-        unsafe {
-            LeafNode::drop_range_and_dealloc(first, first_start, first_end);
-        }
-        rest_guard.drop_remaining();
+        chain.drain();
     }
 }
 
