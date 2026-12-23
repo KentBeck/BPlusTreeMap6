@@ -16,8 +16,6 @@ mod node;
 #[forbid(unsafe_code)]
 mod entry;
 #[forbid(unsafe_code)]
-mod insert;
-#[forbid(unsafe_code)]
 mod invariants;
 #[forbid(unsafe_code)]
 mod iter;
@@ -28,13 +26,11 @@ mod ops;
 #[forbid(unsafe_code)]
 mod range;
 #[forbid(unsafe_code)]
-mod remove;
-#[forbid(unsafe_code)]
 mod search;
 
 pub use map::BPlusTreeMap;
 #[cfg(feature = "delete_profile")]
-pub use remove::DeleteProfile;
+pub use map::DeleteProfile;
 
 /// Convenience drop-in alias for [`std::collections::BTreeMap`].
 pub type BTreeMap<K, V> = BPlusTreeMap<K, V>;

@@ -28,7 +28,7 @@ pub(crate) struct TreeStorage<K, V> {
     pub(super) len: usize,
     pub(super) height: usize,
     #[cfg(feature = "delete_profile")]
-    pub(crate) delete_profile: crate::remove::DeleteProfile,
+    pub(crate) delete_profile: crate::map::DeleteProfile,
 }
 
 // SAFETY: `TreeStorage<K, V>` owns all its `K` and `V` values exclusively, just like `BTreeMap<K, V>`.
@@ -64,7 +64,7 @@ impl<K, V> TreeStorage<K, V> {
             len,
             height,
             #[cfg(feature = "delete_profile")]
-            delete_profile: crate::remove::DeleteProfile {
+            delete_profile: crate::map::DeleteProfile {
                 leaf_rebalance_checks: 0,
                 leaf_borrow_right: 0,
                 leaf_borrow_left: 0,
