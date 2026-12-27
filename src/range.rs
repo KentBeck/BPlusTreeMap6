@@ -7,7 +7,7 @@ use core::iter::FusedIterator;
 use core::ops::{Bound, RangeBounds};
 
 use crate::map::BPlusTreeMap;
-use crate::node::{LeafCursor, LeafCursorMut, LeafRef, TreeStorage};
+use crate::node::{LeafCursor, LeafReference, MutableLeafCursor, RangeEndpoints, TreeStorage};
 use crate::search::search_leaf_in;
 
 /// Validates range bounds with the exact panic semantics of [`std::collections::BTreeMap::range`].
@@ -17,14 +17,14 @@ where
     R: RangeBounds<T>,
 {
     match (range.start_bound(), range.end_bound()) {
-        (Bound::Included(s), Bound::Included(e))
-        | (Bound::Included(s), Bound::Excluded(e))
-        | (Bound::Excluded(s), Bound::Included(e)) => {
-            if s > e {
+        (Bound::Included(start), Bound::Included(end))
+        | (Bound::Included(start), Bound::Excluded(end))
+        | (Bound::Excluded(start), Bound::Included(end)) => {
+            if start > end {
                 panic!("range start is greater than range end in BTreeMap");
             }
         }
-        (Bound::Excluded(s), Bound::Excluded(e)) => match s.cmp(e) {
+        (Bound::Excluded(start), Bound::Excluded(end)) => match start.cmp(end) {
             Ordering::Greater => panic!("range start is greater than range end in BTreeMap"),
             Ordering::Equal => {
                 panic!("range start and end are equal and excluded in BTreeMap")
@@ -35,9 +35,7 @@ where
     }
 }
 
-type RangeEndpoints<'a, K, V> = (LeafRef<'a, K, V>, usize, LeafRef<'a, K, V>, usize);
-
-/// Resolves `range` against `storage` into concrete `(front_leaf, front_idx, back_leaf, back_idx)`
+/// Resolves `range` against `storage` into concrete `(front_leaf, front_index, back_leaf, back_index)`
 /// endpoints, returning `None` if the matching sub-range is empty.
 pub(crate) fn resolve_range_endpoints<'a, K, V, T, R>(
     storage: &'a TreeStorage<K, V>,
@@ -54,39 +52,39 @@ where
         return None;
     }
 
-    let (front_leaf, front_idx) = resolve_start_bound(storage, range.start_bound())?;
-    let (back_leaf, back_idx) = resolve_end_bound(storage, range.end_bound())?;
+    let (front_leaf, front_index) = resolve_start_bound(storage, range.start_bound())?;
+    let (back_leaf, back_index) = resolve_end_bound(storage, range.end_bound())?;
 
     // `front_key > back_key` handles both same-leaf and cross-leaf orderings in O(1).
-    let fk = front_leaf.key_at(front_idx);
-    let bk = back_leaf.key_at(back_idx - 1);
-    if fk.cmp(bk) == Ordering::Greater {
+    let front_key = front_leaf.key_at(front_index);
+    let back_key = back_leaf.key_at(back_index - 1);
+    if front_key.cmp(back_key) == Ordering::Greater {
         None
     } else {
-        Some((front_leaf, front_idx, back_leaf, back_idx))
+        Some((front_leaf, front_index, back_leaf, back_index))
     }
 }
 
 pub(crate) fn resolve_start_bound<'a, K, V, T>(
     storage: &'a TreeStorage<K, V>,
     bound: Bound<&T>,
-) -> Option<(LeafRef<'a, K, V>, usize)>
+) -> Option<(LeafReference<'a, K, V>, usize)>
 where
     T: Ord + ?Sized,
     K: Borrow<T> + Ord,
 {
-    let (k, exclusive) = match bound {
+    let (key, exclusive) = match bound {
         Bound::Unbounded => return Some((storage.first_leaf()?, 0)),
-        Bound::Included(k) => (k, false),
-        Bound::Excluded(k) => (k, true),
+        Bound::Included(key) => (key, false),
+        Bound::Excluded(key) => (key, true),
     };
-    let (leaf, res) = search_leaf_in(storage, k)?;
-    let idx = match res {
-        Ok(i) => i + usize::from(exclusive),
-        Err(i) => i,
+    let (leaf, position) = search_leaf_in(storage, key)?;
+    let index = match position {
+        Ok(found) => found + usize::from(exclusive),
+        Err(insert_at) => insert_at,
     };
-    if idx < leaf.len() {
-        Some((leaf, idx))
+    if index < leaf.length() {
+        Some((leaf, index))
     } else {
         leaf.next().map(|next| (next, 0))
     }
@@ -95,29 +93,29 @@ where
 fn resolve_end_bound<'a, K, V, T>(
     storage: &'a TreeStorage<K, V>,
     bound: Bound<&T>,
-) -> Option<(LeafRef<'a, K, V>, usize)>
+) -> Option<(LeafReference<'a, K, V>, usize)>
 where
     T: Ord + ?Sized,
     K: Borrow<T> + Ord,
 {
-    let (k, inclusive) = match bound {
+    let (key, inclusive) = match bound {
         Bound::Unbounded => {
             let last = storage.last_leaf()?;
-            return Some((last, last.len()));
+            return Some((last, last.length()));
         }
-        Bound::Included(k) => (k, true),
-        Bound::Excluded(k) => (k, false),
+        Bound::Included(key) => (key, true),
+        Bound::Excluded(key) => (key, false),
     };
-    let (leaf, res) = search_leaf_in(storage, k)?;
-    let end_idx = match res {
-        Ok(i) => i + usize::from(inclusive),
-        Err(i) => i,
+    let (leaf, position) = search_leaf_in(storage, key)?;
+    let end_index = match position {
+        Ok(found) => found + usize::from(inclusive),
+        Err(insert_at) => insert_at,
     };
-    if end_idx > 0 {
-        Some((leaf, end_idx))
+    if end_index > 0 {
+        Some((leaf, end_index))
     } else {
-        let prev = leaf.prev()?;
-        Some((prev, prev.len()))
+        let previous = leaf.previous()?;
+        Some((previous, previous.length()))
     }
 }
 
@@ -132,7 +130,7 @@ impl<K, V> BPlusTreeMap<K, V> {
         Range {
             cursor: self
                 .storage
-                .cursor_with(|s| resolve_range_endpoints(s, &range)),
+                .cursor_with(|storage| resolve_range_endpoints(storage, &range)),
         }
     }
 
@@ -146,7 +144,7 @@ impl<K, V> BPlusTreeMap<K, V> {
         RangeMut {
             cursor: self
                 .storage
-                .cursor_mut_with(|s| resolve_range_endpoints(s, &range)),
+                .mutable_cursor_with(|storage| resolve_range_endpoints(storage, &range)),
         }
     }
 }
@@ -175,8 +173,8 @@ impl<K, V> Default for Range<'_, K, V> {
 }
 
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Range<'_, K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.cursor.fmt_debug_entries(f)
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.cursor.format_debug_entries(formatter)
     }
 }
 
@@ -221,21 +219,21 @@ impl<K, V> FusedIterator for Range<'_, K, V> {}
 
 /// A mutable iterator over a sub-range of entries in a [`BPlusTreeMap`].
 pub struct RangeMut<'a, K, V> {
-    cursor: LeafCursorMut<'a, K, V>,
+    cursor: MutableLeafCursor<'a, K, V>,
 }
 
 impl<K, V> Default for RangeMut<'_, K, V> {
     #[inline]
     fn default() -> Self {
         Self {
-            cursor: LeafCursorMut::empty(),
+            cursor: MutableLeafCursor::empty(),
         }
     }
 }
 
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for RangeMut<'_, K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.cursor.fmt_debug_entries(f)
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.cursor.format_debug_entries(formatter)
     }
 }
 

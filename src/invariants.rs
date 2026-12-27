@@ -3,7 +3,9 @@
 use alloc::vec::Vec;
 
 use crate::map::BPlusTreeMap;
-use crate::node::{LeafRef, NodeRef, branch_cap, branch_min, leaf_cap, leaf_min};
+use crate::node::{
+    LeafReference, NodeReference, branch_capacity, branch_minimum, leaf_capacity, leaf_minimum,
+};
 
 impl<K: Ord, V> BPlusTreeMap<K, V> {
     /// Asserts that all B+ tree invariants hold. Panics with a diagnostic message if any
@@ -39,8 +41,8 @@ impl<K: Ord, V> BPlusTreeMap<K, V> {
             .last_leaf()
             .expect("non-empty map must have last_leaf = Some");
 
-        let mut dfs_leaves: Vec<LeafRef<'_, K, V>> = Vec::new();
-        let mut total_len = 0usize;
+        let mut visited_leaves: Vec<LeafReference<'_, K, V>> = Vec::new();
+        let mut total_length = 0usize;
 
         check_node(
             root,
@@ -48,53 +50,61 @@ impl<K: Ord, V> BPlusTreeMap<K, V> {
             true,
             None,
             None,
-            &mut dfs_leaves,
-            &mut total_len,
+            &mut visited_leaves,
+            &mut total_length,
         );
 
         assert_eq!(
-            total_len,
-            self.storage.len(),
-            "map.len ({}) != sum of leaf lengths ({})",
-            self.storage.len(),
-            total_len
+            total_length,
+            self.storage.length(),
+            "map.length ({}) != sum of leaf lengths ({})",
+            self.storage.length(),
+            total_length
         );
         assert!(
-            !dfs_leaves.is_empty(),
+            !visited_leaves.is_empty(),
             "non-empty map must have at least one leaf"
         );
         assert_eq!(
-            dfs_leaves[0].id(),
-            first_leaf.id(),
-            "first_leaf does not match leftmost DFS leaf"
+            visited_leaves[0].identity(),
+            first_leaf.identity(),
+            "first_leaf does not match leftmost visited leaf"
         );
         assert_eq!(
-            dfs_leaves.last().unwrap().id(),
-            last_leaf.id(),
-            "last_leaf does not match rightmost DFS leaf"
+            visited_leaves.last().unwrap().identity(),
+            last_leaf.identity(),
+            "last_leaf does not match rightmost visited leaf"
         );
 
-        // Verify doubly-linked leaf chain matches DFS leaf order in both directions,
+        // Verify doubly-linked leaf chain matches depth-first leaf order in both directions,
         // and verify global strict ascending key order across adjacent leaves.
-        for (i, &leaf) in dfs_leaves.iter().enumerate() {
-            let expected_prev = if i == 0 {
+        for (index, &leaf) in visited_leaves.iter().enumerate() {
+            let expected_previous = if index == 0 {
                 None
             } else {
-                Some(dfs_leaves[i - 1].id())
+                Some(visited_leaves[index - 1].identity())
             };
-            let expected_next = if i + 1 == dfs_leaves.len() {
+            let expected_next = if index + 1 == visited_leaves.len() {
                 None
             } else {
-                Some(dfs_leaves[i + 1].id())
+                Some(visited_leaves[index + 1].identity())
             };
-            assert_eq!(leaf.prev_id(), expected_prev, "leaf {i} prev pointer mismatch");
-            assert_eq!(leaf.next_id(), expected_next, "leaf {i} next pointer mismatch");
+            assert_eq!(
+                leaf.previous_identity(),
+                expected_previous,
+                "leaf {index} previous pointer mismatch"
+            );
+            assert_eq!(
+                leaf.next_identity(),
+                expected_next,
+                "leaf {index} next pointer mismatch"
+            );
 
-            if i > 0 {
-                let prev_leaf = dfs_leaves[i - 1];
+            if index > 0 {
+                let previous_leaf = visited_leaves[index - 1];
                 assert!(
-                    prev_leaf.keys().last().unwrap() < leaf.keys().first().unwrap(),
-                    "keys not strictly increasing across leaf boundary {i}"
+                    previous_leaf.keys().last().unwrap() < leaf.keys().first().unwrap(),
+                    "keys not strictly increasing across leaf boundary {index}"
                 );
             }
         }
@@ -104,66 +114,72 @@ impl<K: Ord, V> BPlusTreeMap<K, V> {
 fn check_keys_and_bounds<K: Ord>(
     kind: &str,
     keys: &[K],
-    cap: usize,
-    min: usize,
+    capacity: usize,
+    minimum: usize,
     is_root: bool,
     lower_bound: Option<&K>,
     upper_bound: Option<&K>,
 ) {
-    let len = keys.len();
-    assert!(len <= cap, "{kind} overflow: {len} > {cap}");
+    let length = keys.len();
+    assert!(length <= capacity, "{kind} overflow: {length} > {capacity}");
     if is_root {
-        assert!(len >= 1, "root {kind} must have >= 1 key");
+        assert!(length >= 1, "root {kind} must have >= 1 key");
     } else {
-        assert!(len >= min, "non-root {kind} underflow: {len} < {min}");
-    }
-    for w in keys.windows(2) {
-        assert!(w[0] < w[1], "{kind} keys not strictly sorted");
-    }
-    if let Some(lo) = lower_bound {
         assert!(
-            keys[0] >= *lo,
-            "{kind} key violates lower fence bound (expected >= sep)"
+            length >= minimum,
+            "non-root {kind} underflow: {length} < {minimum}"
         );
     }
-    if let Some(hi) = upper_bound {
+    for pair in keys.windows(2) {
+        assert!(pair[0] < pair[1], "{kind} keys not strictly sorted");
+    }
+    if let Some(lower) = lower_bound {
         assert!(
-            *keys.last().unwrap() < *hi,
-            "{kind} key violates upper fence bound (expected < sep)"
+            keys[0] >= *lower,
+            "{kind} key violates lower fence bound (expected >= separator)"
+        );
+    }
+    if let Some(upper) = upper_bound {
+        assert!(
+            *keys.last().unwrap() < *upper,
+            "{kind} key violates upper fence bound (expected < separator)"
         );
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn check_node<'a, K: Ord, V>(
-    node: NodeRef<'a, K, V>,
+    node: NodeReference<'a, K, V>,
     expected_height: usize,
     is_root: bool,
     lower_bound: Option<&'a K>,
     upper_bound: Option<&'a K>,
-    dfs_leaves: &mut Vec<LeafRef<'a, K, V>>,
-    total_len: &mut usize,
+    visited_leaves: &mut Vec<LeafReference<'a, K, V>>,
+    total_length: &mut usize,
 ) {
     match node {
-        NodeRef::Leaf(leaf) => {
+        NodeReference::Leaf(leaf) => {
             assert_eq!(expected_height, 0, "LeafNode found at non-zero height");
 
             let keys = leaf.keys();
             check_keys_and_bounds(
                 "LeafNode",
                 keys,
-                leaf_cap::<K, V>(),
-                leaf_min::<K, V>(),
+                leaf_capacity::<K, V>(),
+                leaf_minimum::<K, V>(),
                 is_root,
                 lower_bound,
                 upper_bound,
             );
 
-            dfs_leaves.push(leaf);
-            *total_len += keys.len();
+            visited_leaves.push(leaf);
+            *total_length += keys.len();
         }
-        NodeRef::Branch(branch) => {
-            assert!(expected_height >= 1, "BranchNode found at expected height 0");
+        NodeReference::Branch(branch) => {
+            assert!(
+                expected_height >= 1,
+                "BranchNode found at expected height 0"
+            );
             assert_eq!(
                 branch.height(),
                 expected_height,
@@ -174,26 +190,34 @@ fn check_node<'a, K: Ord, V>(
             check_keys_and_bounds(
                 "BranchNode",
                 keys,
-                branch_cap::<K>(),
-                branch_min::<K>(),
+                branch_capacity::<K>(),
+                branch_minimum::<K>(),
                 is_root,
                 lower_bound,
                 upper_bound,
             );
 
-            let len = keys.len();
-            for i in 0..=len {
-                let child = branch.child_at(i);
-                let child_lo = if i == 0 { lower_bound } else { Some(&keys[i - 1]) };
-                let child_hi = if i == len { upper_bound } else { Some(&keys[i]) };
+            let length = keys.len();
+            for index in 0..=length {
+                let child = branch.child_at(index);
+                let child_lower = if index == 0 {
+                    lower_bound
+                } else {
+                    Some(&keys[index - 1])
+                };
+                let child_upper = if index == length {
+                    upper_bound
+                } else {
+                    Some(&keys[index])
+                };
                 check_node(
                     child,
                     expected_height - 1,
                     false,
-                    child_lo,
-                    child_hi,
-                    dfs_leaves,
-                    total_len,
+                    child_lower,
+                    child_upper,
+                    visited_leaves,
+                    total_length,
                 );
             }
         }

@@ -1,65 +1,67 @@
-//! Low-level `unsafe` operations on `LeafNode` heap blocks (`[LeafHeader | keys | vals]`).
+//! Low-level `unsafe` operations on `LeafNode` heap blocks (`[LeafHeader | keys | values]`).
 
 use alloc::alloc::{alloc, handle_alloc_error};
 use core::ptr::{self, NonNull};
 use core::slice;
 
-use super::{BlockDeallocGuard, LeafHeader, LeafPtr, LeafSpec, SliceDropGuard, leaf_min};
+use super::{
+    BlockDeallocateGuard, LeafHeader, LeafLayout, LeafPointer, SliceDropGuard, leaf_minimum,
+};
 
-/// Namespace of low-level operations on `LeafPtr<K, V>` blocks.
+/// Namespace of low-level operations on `LeafPointer<K, V>` blocks.
 pub(crate) struct LeafNode;
 
 impl LeafNode {
     /// Allocates a new empty `LeafNode` heap block sized for `(K, V)`.
     #[inline]
-    pub(crate) fn alloc<K, V>() -> LeafPtr<K, V> {
-        let layout = LeafSpec::<K, V>::LAYOUT;
+    pub(crate) fn allocate<K, V>() -> LeafPointer<K, V> {
+        let layout = LeafLayout::<K, V>::LAYOUT;
         // SAFETY: `LeafHeader` has non-zero size, so `layout.size() > 0`.
         let raw = unsafe { alloc(layout) };
-        let Some(nn) = NonNull::new(raw) else {
+        let Some(non_null) = NonNull::new(raw) else {
             handle_alloc_error(layout);
         };
-        let ptr = LeafPtr::from_erased(nn);
-        // SAFETY: `ptr` was just allocated with `LeafSpec::LAYOUT` and offset 0 holds `LeafHeader`.
+        let leaf = LeafPointer::from_erased(non_null);
+        // SAFETY: `leaf` was just allocated with `LeafLayout::LAYOUT` and offset 0 holds `LeafHeader`.
         unsafe {
-            ptr.hdr_ptr().write(LeafHeader {
-                len: 0,
-                prev: None,
+            leaf.header_pointer().write(LeafHeader {
+                length: 0,
+                previous: None,
                 next: None,
             });
         }
-        ptr
+        leaf
     }
 
-    /// Drops all initialized `(K, V)` entries in `ptr` (panic-safely) and frees the block.
+    /// Drops all initialized `(K, V)` entries in `leaf` (panic-safely) and frees the block.
     ///
     /// # Safety
-    /// `ptr` must have been allocated by `LeafNode::alloc` and must be uniquely owned.
+    /// `leaf` must have been allocated by `LeafNode::allocate` and must be uniquely owned.
     #[inline]
-    pub(crate) unsafe fn dealloc<K, V>(ptr: LeafPtr<K, V>) {
-        // SAFETY: Caller guarantees unique ownership of `ptr`.
-        let len = unsafe { (*ptr.hdr_ptr()).len as usize };
-        // SAFETY: Dropping `0..len` and freeing the allocation.
+    pub(crate) unsafe fn deallocate<K, V>(leaf: LeafPointer<K, V>) {
+        // SAFETY: Caller guarantees unique ownership of `leaf`.
+        let length = unsafe { (*leaf.header_pointer()).length as usize };
+        // SAFETY: Dropping `0..length` and freeing the allocation.
         unsafe {
-            Self::drop_range_and_dealloc(ptr, 0, len);
+            Self::drop_range_and_deallocate(leaf, 0, length);
         }
     }
 
-    /// Drops `keys[start..end]` and `vals[start..end]` (panic-safely) and frees the block.
+    /// Drops `keys[start..end]` and `values[start..end]` (panic-safely) and frees the block.
     ///
     /// # Safety
-    /// `ptr` must be uniquely owned, and `start..end` must be the exact initialized range
-    /// remaining in `ptr`.
-    pub(crate) unsafe fn drop_range_and_dealloc<K, V>(
-        ptr: LeafPtr<K, V>,
+    /// `leaf` must be uniquely owned, and `start..end` must be the exact initialized range
+    /// remaining in `leaf`.
+    pub(crate) unsafe fn drop_range_and_deallocate<K, V>(
+        leaf: LeafPointer<K, V>,
         start: usize,
         end: usize,
     ) {
-        debug_assert!(start <= end && end <= LeafSpec::<K, V>::CAP);
-        let _block_guard = BlockDeallocGuard(ptr.base(), LeafSpec::<K, V>::LAYOUT);
-        // SAFETY: `ptr` is uniquely owned.
+        debug_assert!(start <= end && end <= LeafLayout::<K, V>::CAPACITY);
+        let _block_guard = BlockDeallocateGuard(leaf.base(), LeafLayout::<K, V>::LAYOUT);
+        // SAFETY: `leaf` is uniquely owned.
         unsafe {
-            (*ptr.hdr_ptr()).len = 0;
+            (*leaf.header_pointer()).length = 0;
         }
         let count = end - start;
         if count == 0 {
@@ -67,321 +69,353 @@ impl LeafNode {
         }
         // SAFETY: `start..end` are initialized and uniquely owned.
         unsafe {
-            let keys_ptr = ptr::slice_from_raw_parts_mut(ptr.keys_ptr().add(start), count);
-            let vals_ptr = ptr::slice_from_raw_parts_mut(ptr.vals_ptr().add(start), count);
-            let _vals_guard = SliceDropGuard(vals_ptr);
-            ptr::drop_in_place(keys_ptr);
+            let keys_slice = ptr::slice_from_raw_parts_mut(leaf.keys_pointer().add(start), count);
+            let values_slice =
+                ptr::slice_from_raw_parts_mut(leaf.values_pointer().add(start), count);
+            let _values_guard = SliceDropGuard(values_slice);
+            ptr::drop_in_place(keys_slice);
         }
     }
 
     #[inline]
-    pub(crate) unsafe fn len<K, V>(ptr: LeafPtr<K, V>) -> usize {
-        // SAFETY: Caller guarantees `ptr` is valid.
-        unsafe { (*ptr.hdr_ptr()).len as usize }
+    pub(crate) unsafe fn length<K, V>(leaf: LeafPointer<K, V>) -> usize {
+        // SAFETY: Caller guarantees `leaf` is valid.
+        unsafe { (*leaf.header_pointer()).length as usize }
     }
 
     #[inline]
-    pub(crate) unsafe fn is_full<K, V>(ptr: LeafPtr<K, V>) -> bool {
-        // SAFETY: Caller guarantees `ptr` is valid.
-        unsafe { Self::len(ptr) == LeafSpec::<K, V>::CAP }
+    pub(crate) unsafe fn is_full<K, V>(leaf: LeafPointer<K, V>) -> bool {
+        // SAFETY: Caller guarantees `leaf` is valid.
+        unsafe { Self::length(leaf) == LeafLayout::<K, V>::CAPACITY }
     }
 
     #[inline]
-    pub(crate) unsafe fn next<K, V>(ptr: LeafPtr<K, V>) -> Option<LeafPtr<K, V>> {
-        // SAFETY: Caller guarantees `ptr` is valid.
-        unsafe { (*ptr.hdr_ptr()).next }
+    pub(crate) unsafe fn next<K, V>(leaf: LeafPointer<K, V>) -> Option<LeafPointer<K, V>> {
+        // SAFETY: Caller guarantees `leaf` is valid.
+        unsafe { (*leaf.header_pointer()).next }
     }
 
     #[inline]
-    pub(crate) unsafe fn prev<K, V>(ptr: LeafPtr<K, V>) -> Option<LeafPtr<K, V>> {
-        // SAFETY: Caller guarantees `ptr` is valid.
-        unsafe { (*ptr.hdr_ptr()).prev }
+    pub(crate) unsafe fn previous<K, V>(leaf: LeafPointer<K, V>) -> Option<LeafPointer<K, V>> {
+        // SAFETY: Caller guarantees `leaf` is valid.
+        unsafe { (*leaf.header_pointer()).previous }
     }
 
     #[inline]
-    pub(crate) unsafe fn keys<'a, K, V>(ptr: LeafPtr<K, V>) -> &'a [K] {
-        // SAFETY: Caller guarantees `ptr` is valid for `'a`.
+    pub(crate) unsafe fn keys<'a, K, V>(leaf: LeafPointer<K, V>) -> &'a [K] {
+        // SAFETY: Caller guarantees `leaf` is valid for `'a`.
         unsafe {
-            let len = Self::len(ptr);
-            slice::from_raw_parts(ptr.keys_ptr(), len)
+            let length = Self::length(leaf);
+            slice::from_raw_parts(leaf.keys_pointer(), length)
         }
     }
 
     #[inline]
-    pub(crate) unsafe fn key_at<'a, K, V>(ptr: LeafPtr<K, V>, idx: usize) -> &'a K {
-        // SAFETY: Caller guarantees `ptr` is valid for `'a` and `idx < len`.
+    pub(crate) unsafe fn key_at<'a, K, V>(leaf: LeafPointer<K, V>, index: usize) -> &'a K {
+        // SAFETY: Caller guarantees `leaf` is valid for `'a` and `index < length`.
         unsafe {
-            debug_assert!(idx < Self::len(ptr));
-            &*ptr.keys_ptr().add(idx)
+            debug_assert!(index < Self::length(leaf));
+            &*leaf.keys_pointer().add(index)
         }
     }
 
     #[inline]
-    pub(crate) unsafe fn val_at<'a, K, V>(ptr: LeafPtr<K, V>, idx: usize) -> &'a V {
-        // SAFETY: Caller guarantees `ptr` is valid for `'a` and `idx < len`.
+    pub(crate) unsafe fn value_at<'a, K, V>(leaf: LeafPointer<K, V>, index: usize) -> &'a V {
+        // SAFETY: Caller guarantees `leaf` is valid for `'a` and `index < length`.
         unsafe {
-            debug_assert!(idx < Self::len(ptr));
-            &*ptr.vals_ptr().add(idx)
+            debug_assert!(index < Self::length(leaf));
+            &*leaf.values_pointer().add(index)
         }
     }
 
     #[inline]
-    pub(crate) unsafe fn val_mut_at<'a, K, V>(ptr: LeafPtr<K, V>, idx: usize) -> &'a mut V {
-        // SAFETY: Caller guarantees exclusive access to slot `idx` for `'a`.
+    pub(crate) unsafe fn mutable_value_at<'a, K, V>(
+        leaf: LeafPointer<K, V>,
+        index: usize,
+    ) -> &'a mut V {
+        // SAFETY: Caller guarantees exclusive access to slot `index` for `'a`.
         unsafe {
-            debug_assert!(idx < Self::len(ptr));
-            &mut *ptr.vals_ptr().add(idx)
+            debug_assert!(index < Self::length(leaf));
+            &mut *leaf.values_pointer().add(index)
         }
     }
 
     #[inline]
-    pub(crate) unsafe fn kv_at<'a, K, V>(ptr: LeafPtr<K, V>, idx: usize) -> (&'a K, &'a V) {
-        // SAFETY: Caller guarantees `ptr` is valid for `'a` and `idx < len`.
+    pub(crate) unsafe fn entry_at<'a, K, V>(leaf: LeafPointer<K, V>, index: usize) -> (&'a K, &'a V) {
+        // SAFETY: Caller guarantees `leaf` is valid for `'a` and `index < length`.
         unsafe {
-            debug_assert!(idx < Self::len(ptr));
-            (&*ptr.keys_ptr().add(idx), &*ptr.vals_ptr().add(idx))
+            debug_assert!(index < Self::length(leaf));
+            (
+                &*leaf.keys_pointer().add(index),
+                &*leaf.values_pointer().add(index),
+            )
         }
     }
 
     #[inline]
-    pub(crate) unsafe fn kv_mut_at<'a, K, V>(ptr: LeafPtr<K, V>, idx: usize) -> (&'a K, &'a mut V) {
-        // SAFETY: Caller guarantees exclusive access to slot `idx` for `'a`; `keys`/`vals` are disjoint.
+    pub(crate) unsafe fn mutable_entry_at<'a, K, V>(
+        leaf: LeafPointer<K, V>,
+        index: usize,
+    ) -> (&'a K, &'a mut V) {
+        // SAFETY: Caller guarantees exclusive access to slot `index` for `'a`; `keys`/`values` are disjoint.
         unsafe {
-            debug_assert!(idx < Self::len(ptr));
-            (&*ptr.keys_ptr().add(idx), &mut *ptr.vals_ptr().add(idx))
+            debug_assert!(index < Self::length(leaf));
+            (
+                &*leaf.keys_pointer().add(index),
+                &mut *leaf.values_pointer().add(index),
+            )
         }
     }
 
     #[inline]
-    pub(crate) unsafe fn replace_val<K, V>(ptr: LeafPtr<K, V>, idx: usize, val: V) -> V {
-        // SAFETY: Caller guarantees exclusive access to `ptr` and `idx < len`.
-        unsafe { core::mem::replace(Self::val_mut_at(ptr, idx), val) }
+    pub(crate) unsafe fn replace_value<K, V>(
+        leaf: LeafPointer<K, V>,
+        index: usize,
+        value: V,
+    ) -> V {
+        // SAFETY: Caller guarantees exclusive access to `leaf` and `index < length`.
+        unsafe { core::mem::replace(Self::mutable_value_at(leaf, index), value) }
     }
 
-    /// Copies `count` `(key, val)` slots from `src[src_idx..]` into distinct `dst[dst_idx..]`.
+    /// Copies `count` `(key, value)` slots from `source[source_index..]` into distinct
+    /// `destination[destination_index..]`.
     ///
     /// # Safety
-    /// `src` and `dst` must be distinct, exclusively accessible leaves with valid slot ranges.
+    /// `source` and `destination` must be distinct, exclusively accessible leaves with valid slot ranges.
     #[inline]
-    pub(crate) unsafe fn copy_kv_nonoverlapping<K, V>(
-        src: LeafPtr<K, V>,
-        src_idx: usize,
-        dst: LeafPtr<K, V>,
-        dst_idx: usize,
+    pub(crate) unsafe fn copy_entries_nonoverlapping<K, V>(
+        source: LeafPointer<K, V>,
+        source_index: usize,
+        destination: LeafPointer<K, V>,
+        destination_index: usize,
         count: usize,
     ) {
         if count > 0 {
             // SAFETY: Distinct leaves and in-bounds slot ranges guaranteed by caller.
             unsafe {
                 ptr::copy_nonoverlapping(
-                    src.keys_ptr().add(src_idx),
-                    dst.keys_ptr().add(dst_idx),
+                    source.keys_pointer().add(source_index),
+                    destination.keys_pointer().add(destination_index),
                     count,
                 );
                 ptr::copy_nonoverlapping(
-                    src.vals_ptr().add(src_idx),
-                    dst.vals_ptr().add(dst_idx),
+                    source.values_pointer().add(source_index),
+                    destination.values_pointer().add(destination_index),
                     count,
                 );
             }
         }
     }
 
-    /// Shifts `count` `(key, val)` slots within `ptr` from `src_idx` to `dst_idx` (may overlap).
+    /// Shifts `count` `(key, value)` slots within `leaf` from `source_index` to `destination_index`
+    /// (ranges may overlap).
     ///
     /// # Safety
-    /// `ptr` must be exclusively accessible with valid in-bounds slot ranges.
+    /// `leaf` must be exclusively accessible with valid in-bounds slot ranges.
     #[inline]
-    pub(crate) unsafe fn shift_kv<K, V>(
-        ptr: LeafPtr<K, V>,
-        src_idx: usize,
-        dst_idx: usize,
+    pub(crate) unsafe fn shift_entries<K, V>(
+        leaf: LeafPointer<K, V>,
+        source_index: usize,
+        destination_index: usize,
         count: usize,
     ) {
         if count > 0 {
             // SAFETY: Exclusive access and in-bounds slot ranges guaranteed by caller.
             unsafe {
-                ptr::copy(ptr.keys_ptr().add(src_idx), ptr.keys_ptr().add(dst_idx), count);
-                ptr::copy(ptr.vals_ptr().add(src_idx), ptr.vals_ptr().add(dst_idx), count);
+                ptr::copy(
+                    leaf.keys_pointer().add(source_index),
+                    leaf.keys_pointer().add(destination_index),
+                    count,
+                );
+                ptr::copy(
+                    leaf.values_pointer().add(source_index),
+                    leaf.values_pointer().add(destination_index),
+                    count,
+                );
             }
         }
     }
 
-    /// Inserts `(key, val)` at `idx`, shifting `idx..len` right by 1.
+    /// Inserts `(key, value)` at `index`, shifting `index..length` right by 1.
     ///
     /// # Safety
-    /// `ptr` must be exclusively accessible with `len < LeafSpec::CAP` and `idx <= len`.
-    pub(crate) unsafe fn insert_at<K, V>(ptr: LeafPtr<K, V>, idx: usize, key: K, val: V) {
+    /// `leaf` must be exclusively accessible with `length < LeafLayout::CAPACITY` and `index <= length`.
+    pub(crate) unsafe fn insert_at<K, V>(
+        leaf: LeafPointer<K, V>,
+        index: usize,
+        key: K,
+        value: V,
+    ) {
         // SAFETY: Caller guarantees exclusive access and room in leaf.
         unsafe {
-            let len = Self::len(ptr);
-            debug_assert!(len < LeafSpec::<K, V>::CAP);
-            debug_assert!(idx <= len);
-            Self::shift_kv(ptr, idx, idx + 1, len - idx);
-            ptr.keys_ptr().add(idx).write(key);
-            ptr.vals_ptr().add(idx).write(val);
-            (*ptr.hdr_ptr()).len = (len + 1) as u16;
+            let length = Self::length(leaf);
+            debug_assert!(length < LeafLayout::<K, V>::CAPACITY);
+            debug_assert!(index <= length);
+            Self::shift_entries(leaf, index, index + 1, length - index);
+            leaf.keys_pointer().add(index).write(key);
+            leaf.values_pointer().add(index).write(value);
+            (*leaf.header_pointer()).length = (length + 1) as u16;
         }
     }
 
-    /// Removes and returns `(K, V)` at `idx`, shifting `idx + 1..len` left by 1.
+    /// Removes and returns `(K, V)` at `index`, shifting `index + 1..length` left by 1.
     ///
     /// # Safety
-    /// `ptr` must be exclusively accessible with `idx < len`.
-    pub(crate) unsafe fn remove_at<K, V>(ptr: LeafPtr<K, V>, idx: usize) -> (K, V) {
-        // SAFETY: Caller guarantees exclusive access and `idx < len`.
+    /// `leaf` must be exclusively accessible with `index < length`.
+    pub(crate) unsafe fn remove_at<K, V>(leaf: LeafPointer<K, V>, index: usize) -> (K, V) {
+        // SAFETY: Caller guarantees exclusive access and `index < length`.
         unsafe {
-            let len = Self::len(ptr);
-            debug_assert!(idx < len);
-            let k = ptr.keys_ptr().add(idx).read();
-            let v = ptr.vals_ptr().add(idx).read();
-            Self::shift_kv(ptr, idx + 1, idx, len - idx - 1);
-            (*ptr.hdr_ptr()).len = (len - 1) as u16;
-            (k, v)
+            let length = Self::length(leaf);
+            debug_assert!(index < length);
+            let key = leaf.keys_pointer().add(index).read();
+            let value = leaf.values_pointer().add(index).read();
+            Self::shift_entries(leaf, index + 1, index, length - index - 1);
+            (*leaf.header_pointer()).length = (length - 1) as u16;
+            (key, value)
         }
     }
 
-    /// Splits a full `LeafNode` while inserting `(key, val)` at `idx`.
-    /// Returns `(separator_key, new_right_leaf_ptr)` and splices `right` after `self_ptr`.
+    /// Splits a full `LeafNode` while inserting `(key, value)` at `index`.
+    /// Returns `(separator_key, new_right_leaf)` and splices `right` after `leaf`.
     ///
     /// Panic-safe: `K::clone` and allocation happen before any raw memory moves.
     ///
     /// # Safety
-    /// `self_ptr` must be exclusively accessible and full (`len == LeafSpec::CAP`).
+    /// `leaf` must be exclusively accessible and full (`length == LeafLayout::CAPACITY`).
     pub(crate) unsafe fn split_and_insert<K: Clone, V>(
-        self_ptr: LeafPtr<K, V>,
-        idx: usize,
+        leaf: LeafPointer<K, V>,
+        index: usize,
         key: K,
-        val: V,
-    ) -> (K, LeafPtr<K, V>) {
-        let cap = LeafSpec::<K, V>::CAP;
-        let split_at = cap / 2;
-        let right_len = (cap + 1) - split_at;
+        value: V,
+    ) -> (K, LeafPointer<K, V>) {
+        let capacity = LeafLayout::<K, V>::CAPACITY;
+        let split_at = capacity / 2;
+        let right_length = (capacity + 1) - split_at;
 
-        // SAFETY: Caller guarantees exclusive access to full leaf `self_ptr`.
+        // SAFETY: Caller guarantees exclusive access to full `leaf`.
         unsafe {
-            debug_assert_eq!(Self::len(self_ptr), cap);
-            debug_assert!(idx <= cap);
+            debug_assert_eq!(Self::length(leaf), capacity);
+            debug_assert!(index <= capacity);
 
-            // Clone separator FIRST so any panic leaves `self_ptr` untouched.
-            let sep = if idx == split_at {
+            // Clone separator FIRST so any panic leaves `leaf` untouched.
+            let separator = if index == split_at {
                 key.clone()
-            } else if idx < split_at {
-                Self::key_at(self_ptr, split_at - 1).clone()
+            } else if index < split_at {
+                Self::key_at(leaf, split_at - 1).clone()
             } else {
-                Self::key_at(self_ptr, split_at).clone()
+                Self::key_at(leaf, split_at).clone()
             };
 
-            let right_ptr = Self::alloc::<K, V>();
+            let right = Self::allocate::<K, V>();
 
-            if idx < split_at {
+            if index < split_at {
                 let move_start = split_at - 1;
-                debug_assert_eq!(cap - move_start, right_len);
-                Self::copy_kv_nonoverlapping(self_ptr, move_start, right_ptr, 0, right_len);
-                Self::shift_kv(self_ptr, idx, idx + 1, move_start - idx);
-                self_ptr.keys_ptr().add(idx).write(key);
-                self_ptr.vals_ptr().add(idx).write(val);
+                debug_assert_eq!(capacity - move_start, right_length);
+                Self::copy_entries_nonoverlapping(leaf, move_start, right, 0, right_length);
+                Self::shift_entries(leaf, index, index + 1, move_start - index);
+                leaf.keys_pointer().add(index).write(key);
+                leaf.values_pointer().add(index).write(value);
             } else {
-                let right_idx = idx - split_at;
-                let right_after = cap - idx;
-                debug_assert_eq!(right_idx + 1 + right_after, right_len);
-                Self::copy_kv_nonoverlapping(self_ptr, split_at, right_ptr, 0, right_idx);
-                right_ptr.keys_ptr().add(right_idx).write(key);
-                right_ptr.vals_ptr().add(right_idx).write(val);
-                Self::copy_kv_nonoverlapping(self_ptr, idx, right_ptr, right_idx + 1, right_after);
+                let right_index = index - split_at;
+                let right_after = capacity - index;
+                debug_assert_eq!(right_index + 1 + right_after, right_length);
+                Self::copy_entries_nonoverlapping(leaf, split_at, right, 0, right_index);
+                right.keys_pointer().add(right_index).write(key);
+                right.values_pointer().add(right_index).write(value);
+                Self::copy_entries_nonoverlapping(leaf, index, right, right_index + 1, right_after);
             }
 
-            (*self_ptr.hdr_ptr()).len = split_at as u16;
-            (*right_ptr.hdr_ptr()).len = right_len as u16;
+            (*leaf.header_pointer()).length = split_at as u16;
+            (*right.header_pointer()).length = right_length as u16;
 
-            // Splice `right_ptr` into the doubly-linked leaf chain right after `self_ptr`.
-            let old_next = (*self_ptr.hdr_ptr()).next;
-            (*right_ptr.hdr_ptr()).prev = Some(self_ptr);
-            (*right_ptr.hdr_ptr()).next = old_next;
-            (*self_ptr.hdr_ptr()).next = Some(right_ptr);
-            if let Some(next_ptr) = old_next {
-                (*next_ptr.hdr_ptr()).prev = Some(right_ptr);
+            // Splice `right` into the doubly-linked leaf chain right after `leaf`.
+            let old_next = (*leaf.header_pointer()).next;
+            (*right.header_pointer()).previous = Some(leaf);
+            (*right.header_pointer()).next = old_next;
+            (*leaf.header_pointer()).next = Some(right);
+            if let Some(next_leaf) = old_next {
+                (*next_leaf.header_pointer()).previous = Some(right);
             }
 
-            (sep, right_ptr)
+            (separator, right)
         }
     }
 
-    /// Appends all entries from `right_ptr` onto `left_ptr`, empties `right_ptr`,
-    /// and unlinks `right_ptr` from the doubly-linked leaf chain.
+    /// Appends all entries from `right` onto `left`, empties `right`,
+    /// and unlinks `right` from the doubly-linked leaf chain.
     ///
     /// # Safety
-    /// `left_ptr` and `right_ptr` must be distinct, exclusively accessible adjacent leaves
-    /// with `left.len + right.len <= LeafSpec::CAP`.
-    pub(crate) unsafe fn merge_from_right<K, V>(left_ptr: LeafPtr<K, V>, right_ptr: LeafPtr<K, V>) {
-        debug_assert_ne!(left_ptr, right_ptr);
+    /// `left` and `right` must be distinct, exclusively accessible adjacent leaves
+    /// with `left.length + right.length <= LeafLayout::CAPACITY`.
+    pub(crate) unsafe fn merge_from_right<K, V>(left: LeafPointer<K, V>, right: LeafPointer<K, V>) {
+        debug_assert_ne!(left, right);
         // SAFETY: Distinct, exclusively accessible leaves.
         unsafe {
-            let l_len = Self::len(left_ptr);
-            let r_len = Self::len(right_ptr);
-            debug_assert!(l_len + r_len <= LeafSpec::<K, V>::CAP);
+            let left_length = Self::length(left);
+            let right_length = Self::length(right);
+            debug_assert!(left_length + right_length <= LeafLayout::<K, V>::CAPACITY);
 
-            if r_len > 0 {
-                Self::copy_kv_nonoverlapping(right_ptr, 0, left_ptr, l_len, r_len);
-                (*left_ptr.hdr_ptr()).len = (l_len + r_len) as u16;
-                (*right_ptr.hdr_ptr()).len = 0;
+            if right_length > 0 {
+                Self::copy_entries_nonoverlapping(right, 0, left, left_length, right_length);
+                (*left.header_pointer()).length = (left_length + right_length) as u16;
+                (*right.header_pointer()).length = 0;
             }
 
-            let after = (*right_ptr.hdr_ptr()).next;
-            (*left_ptr.hdr_ptr()).next = after;
-            if let Some(after_ptr) = after {
-                (*after_ptr.hdr_ptr()).prev = Some(left_ptr);
+            let after = (*right.header_pointer()).next;
+            (*left.header_pointer()).next = after;
+            if let Some(after_leaf) = after {
+                (*after_leaf.header_pointer()).previous = Some(left);
             }
-            (*right_ptr.hdr_ptr()).prev = None;
-            (*right_ptr.hdr_ptr()).next = None;
+            (*right.header_pointer()).previous = None;
+            (*right.header_pointer()).next = None;
         }
     }
 
-    /// Borrows the last entry from `left_ptr` into the front of `right_ptr`.
+    /// Borrows the last entry from `left` into the front of `right`.
     /// Returns the new separator key for the parent `BranchNode`.
     ///
     /// # Safety
-    /// `left_ptr` and `right_ptr` must be distinct, exclusively accessible leaves with
-    /// `left.len > leaf_min` and `right.len < leaf_cap`.
+    /// `left` and `right` must be distinct, exclusively accessible leaves with
+    /// `left.length > leaf_minimum` and `right.length < leaf_capacity`.
     pub(crate) unsafe fn borrow_from_left<K: Clone, V>(
-        left_ptr: LeafPtr<K, V>,
-        right_ptr: LeafPtr<K, V>,
+        left: LeafPointer<K, V>,
+        right: LeafPointer<K, V>,
     ) -> K {
-        debug_assert_ne!(left_ptr, right_ptr);
+        debug_assert_ne!(left, right);
         // SAFETY: Distinct, exclusively accessible leaves.
         unsafe {
-            let l_len = Self::len(left_ptr);
-            debug_assert!(l_len > leaf_min::<K, V>());
-            debug_assert!(Self::len(right_ptr) < LeafSpec::<K, V>::CAP);
+            let left_length = Self::length(left);
+            debug_assert!(left_length > leaf_minimum::<K, V>());
+            debug_assert!(Self::length(right) < LeafLayout::<K, V>::CAPACITY);
 
-            let new_sep = Self::key_at(left_ptr, l_len - 1).clone();
-            let (k, v) = Self::remove_at(left_ptr, l_len - 1);
-            Self::insert_at(right_ptr, 0, k, v);
-            new_sep
+            let new_separator = Self::key_at(left, left_length - 1).clone();
+            let (key, value) = Self::remove_at(left, left_length - 1);
+            Self::insert_at(right, 0, key, value);
+            new_separator
         }
     }
 
-    /// Borrows the first entry from `right_ptr` into the back of `left_ptr`.
+    /// Borrows the first entry from `right` into the back of `left`.
     /// Returns the new separator key for the parent `BranchNode` (the new `right[0]`).
     ///
     /// # Safety
-    /// `left_ptr` and `right_ptr` must be distinct, exclusively accessible leaves with
-    /// `right.len > leaf_min` and `left.len < leaf_cap`.
+    /// `left` and `right` must be distinct, exclusively accessible leaves with
+    /// `right.length > leaf_minimum` and `left.length < leaf_capacity`.
     pub(crate) unsafe fn borrow_from_right<K: Clone, V>(
-        left_ptr: LeafPtr<K, V>,
-        right_ptr: LeafPtr<K, V>,
+        left: LeafPointer<K, V>,
+        right: LeafPointer<K, V>,
     ) -> K {
-        debug_assert_ne!(left_ptr, right_ptr);
+        debug_assert_ne!(left, right);
         // SAFETY: Distinct, exclusively accessible leaves.
         unsafe {
-            debug_assert!(Self::len(right_ptr) > leaf_min::<K, V>());
-            debug_assert!(Self::len(left_ptr) < LeafSpec::<K, V>::CAP);
+            debug_assert!(Self::length(right) > leaf_minimum::<K, V>());
+            debug_assert!(Self::length(left) < LeafLayout::<K, V>::CAPACITY);
 
-            let new_sep = Self::key_at(right_ptr, 1).clone();
-            let (k, v) = Self::remove_at(right_ptr, 0);
-            let l_len = Self::len(left_ptr);
-            Self::insert_at(left_ptr, l_len, k, v);
-            new_sep
+            let new_separator = Self::key_at(right, 1).clone();
+            let (key, value) = Self::remove_at(right, 0);
+            let left_length = Self::length(left);
+            Self::insert_at(left, left_length, key, value);
+            new_separator
         }
     }
 }

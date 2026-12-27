@@ -3,7 +3,7 @@
 use core::borrow::Borrow;
 use core::cmp::Ordering;
 
-use crate::node::{LeafRef, TreeStorage};
+use crate::node::{LeafReference, TreeStorage};
 
 /// Searches a sorted `LeafNode` key slice for `target` using `Ord::cmp`.
 #[inline]
@@ -12,25 +12,25 @@ where
     K: Borrow<Q> + Ord,
     Q: Ord + ?Sized,
 {
-    let idx = keys.partition_point(|k| k.borrow().cmp(target) == Ordering::Less);
-    if idx < keys.len() && keys[idx].borrow().cmp(target) == Ordering::Equal {
-        Ok(idx)
+    let index = keys.partition_point(|key| key.borrow().cmp(target) == Ordering::Less);
+    if index < keys.len() && keys[index].borrow().cmp(target) == Ordering::Equal {
+        Ok(index)
     } else {
-        Err(idx)
+        Err(index)
     }
 }
 
 /// Returns the child index in a `BranchNode` whose subtree may contain `target`.
 ///
-/// Recall the fence invariant: `children[i]` holds keys `< keys[i]`, while
-/// `children[i + 1]` holds keys `>= keys[i]`.
+/// Recall the fence invariant: `children[index]` holds keys `< keys[index]`, while
+/// `children[index + 1]` holds keys `>= keys[index]`.
 #[inline]
 pub(crate) fn search_branch_child<K, Q>(keys: &[K], target: &Q) -> usize
 where
     K: Borrow<Q> + Ord,
     Q: Ord + ?Sized,
 {
-    keys.partition_point(|k| k.borrow().cmp(target) != Ordering::Greater)
+    keys.partition_point(|key| key.borrow().cmp(target) != Ordering::Greater)
 }
 
 /// Descends from `root` to the `LeafNode` that contains (or would contain) `key`.
@@ -38,7 +38,7 @@ where
 pub(crate) fn find_leaf_in<'a, K, V, Q>(
     storage: &'a TreeStorage<K, V>,
     key: &Q,
-) -> Option<LeafRef<'a, K, V>>
+) -> Option<LeafReference<'a, K, V>>
 where
     K: Borrow<Q> + Ord,
     Q: Ord + ?Sized,
@@ -51,12 +51,11 @@ where
 pub(crate) fn search_leaf_in<'a, K, V, Q>(
     storage: &'a TreeStorage<K, V>,
     key: &Q,
-) -> Option<(LeafRef<'a, K, V>, Result<usize, usize>)>
+) -> Option<(LeafReference<'a, K, V>, Result<usize, usize>)>
 where
     K: Borrow<Q> + Ord,
     Q: Ord + ?Sized,
 {
     let leaf = find_leaf_in(storage, key)?;
-    let res = search_leaf_keys(leaf.keys(), key);
-    Some((leaf, res))
+    Some((leaf, search_leaf_keys(leaf.keys(), key)))
 }

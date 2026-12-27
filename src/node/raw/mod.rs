@@ -6,8 +6,8 @@
 //!
 //! Each node is a single heap allocation whose raw `NonNull<u8>` base pointer retains full
 //! provenance over its three disjoint regions:
-//! - `LeafNode`: `[LeafHeader | keys: [K; CAP] | vals: [V; CAP]]`
-//! - `BranchNode`: `[BranchHeader | keys: [K; CAP] | children: [ErasedPtr; CAP + 1]]`
+//! - `LeafNode`: `[LeafHeader | keys: [K; CAPACITY] | values: [V; CAPACITY]]`
+//! - `BranchNode`: `[BranchHeader | keys: [K; CAPACITY] | children: [ErasedPointer; CAPACITY + 1]]`
 
 mod branch;
 mod leaf;
@@ -20,38 +20,46 @@ use core::ptr::{self, NonNull};
 pub(crate) use branch::BranchNode;
 pub(crate) use leaf::LeafNode;
 
-pub(crate) type ErasedPtr = NonNull<u8>;
+pub(crate) type ErasedPointer = NonNull<u8>;
 
 #[inline]
-const fn align_up(offset: usize, align: usize) -> usize {
-    (offset + align - 1) & !(align - 1)
+const fn align_up(offset: usize, alignment: usize) -> usize {
+    (offset + alignment - 1) & !(alignment - 1)
 }
 
 #[inline]
-const fn max_usize(a: usize, b: usize) -> usize {
-    if a > b { a } else { b }
+const fn maximum_usize(first: usize, second: usize) -> usize {
+    if first > second { first } else { second }
 }
 
 #[cfg(not(feature = "small-nodes"))]
 #[inline]
-const fn clamp_even_cap(raw: usize, min_cap: usize, max_cap: usize) -> usize {
-    let clamped = if raw < min_cap {
-        min_cap
-    } else if raw > max_cap {
-        max_cap
+const fn clamp_even_capacity(
+    raw: usize,
+    minimum_capacity: usize,
+    maximum_capacity: usize,
+) -> usize {
+    let clamped = if raw < minimum_capacity {
+        minimum_capacity
+    } else if raw > maximum_capacity {
+        maximum_capacity
     } else {
         raw
     };
     let even = clamped & !1;
-    if even < min_cap { min_cap } else { even }
+    if even < minimum_capacity {
+        minimum_capacity
+    } else {
+        even
+    }
 }
 
 /// Compile-time adaptive `LeafNode` capacity for `(K, V)` (always even and `>= 4`).
 ///
-/// Targets ~256 bytes of keys per leaf (keeping SoA key search cache-hot even for large `V`),
-/// while capping total leaf payload at 8 KiB so huge types stay compact.
+/// Targets ~256 bytes of keys per leaf (keeping Structure-of-Arrays key search cache-hot even
+/// for large `V`), while capping total leaf payload at 8 KiB so huge types stay compact.
 #[cfg_attr(feature = "small-nodes", allow(clippy::extra_unused_type_parameters))]
-pub(crate) const fn leaf_cap<K, V>() -> usize {
+pub(crate) const fn leaf_capacity<K, V>() -> usize {
     #[cfg(feature = "small-nodes")]
     {
         4
@@ -59,22 +67,22 @@ pub(crate) const fn leaf_cap<K, V>() -> usize {
     #[cfg(not(feature = "small-nodes"))]
     {
         const TARGET_KEY_BYTES: usize = 256;
-        const MAX_LEAF_PAYLOAD_BYTES: usize = 8 * 1024;
-        const MAX_CAP: usize = 32;
-        const MIN_CAP: usize = 4;
+        const MAXIMUM_LEAF_PAYLOAD_BYTES: usize = 8 * 1024;
+        const MAXIMUM_CAPACITY: usize = 32;
+        const MINIMUM_CAPACITY: usize = 4;
 
-        let k_size = size_of::<K>();
-        let by_key = if k_size == 0 {
-            MAX_CAP
+        let key_size = size_of::<K>();
+        let by_key = if key_size == 0 {
+            MAXIMUM_CAPACITY
         } else {
-            TARGET_KEY_BYTES / k_size
+            TARGET_KEY_BYTES / key_size
         };
 
-        let slot_size = k_size.saturating_add(size_of::<V>());
+        let slot_size = key_size.saturating_add(size_of::<V>());
         let by_payload = if slot_size == 0 {
-            MAX_CAP
+            MAXIMUM_CAPACITY
         } else {
-            MAX_LEAF_PAYLOAD_BYTES / slot_size
+            MAXIMUM_LEAF_PAYLOAD_BYTES / slot_size
         };
 
         let raw = if by_key < by_payload {
@@ -82,21 +90,21 @@ pub(crate) const fn leaf_cap<K, V>() -> usize {
         } else {
             by_payload
         };
-        clamp_even_cap(raw, MIN_CAP, MAX_CAP)
+        clamp_even_capacity(raw, MINIMUM_CAPACITY, MAXIMUM_CAPACITY)
     }
 }
 
 /// Minimum occupancy of a non-root `LeafNode` for `(K, V)`.
 #[inline]
-pub(crate) const fn leaf_min<K, V>() -> usize {
-    leaf_cap::<K, V>() / 2
+pub(crate) const fn leaf_minimum<K, V>() -> usize {
+    leaf_capacity::<K, V>() / 2
 }
 
 /// Compile-time adaptive `BranchNode` separator capacity for `K` (always even and `>= 4`).
 ///
-/// Targets 4 KiB of `(K, child_ptr)` payload per `BranchNode` (e.g., 256 for `u64`, 128 for `String`).
+/// Targets 4 KiB of `(K, child_pointer)` payload per `BranchNode` (e.g., 256 for `u64`, 128 for `String`).
 #[cfg_attr(feature = "small-nodes", allow(clippy::extra_unused_type_parameters))]
-pub(crate) const fn branch_cap<K>() -> usize {
+pub(crate) const fn branch_capacity<K>() -> usize {
     #[cfg(feature = "small-nodes")]
     {
         4
@@ -104,21 +112,25 @@ pub(crate) const fn branch_cap<K>() -> usize {
     #[cfg(not(feature = "small-nodes"))]
     {
         const TARGET_BRANCH_BYTES: usize = 4 * 1024;
-        const MAX_CAP: usize = 256;
-        const MIN_CAP: usize = 4;
+        const MAXIMUM_CAPACITY: usize = 256;
+        const MINIMUM_CAPACITY: usize = 4;
 
-        let slot_size = size_of::<K>().saturating_add(size_of::<ErasedPtr>());
-        clamp_even_cap(TARGET_BRANCH_BYTES / slot_size, MIN_CAP, MAX_CAP)
+        let slot_size = size_of::<K>().saturating_add(size_of::<ErasedPointer>());
+        clamp_even_capacity(
+            TARGET_BRANCH_BYTES / slot_size,
+            MINIMUM_CAPACITY,
+            MAXIMUM_CAPACITY,
+        )
     }
 }
 
 /// Minimum separator occupancy of a non-root `BranchNode` for `K`.
 #[inline]
-pub(crate) const fn branch_min<K>() -> usize {
-    branch_cap::<K>() / 2
+pub(crate) const fn branch_minimum<K>() -> usize {
+    branch_capacity::<K>() / 2
 }
 
-macro_rules! define_node_ptr {
+macro_rules! define_node_pointer {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
         pub(crate) struct $name<K, V>(NonNull<u8>, PhantomData<(K, V)>);
@@ -142,19 +154,19 @@ macro_rules! define_node_ptr {
         impl<K, V> Eq for $name<K, V> {}
 
         impl<K, V> core::fmt::Debug for $name<K, V> {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.debug_tuple(stringify!($name)).field(&self.0).finish()
+            fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.debug_tuple(stringify!($name)).field(&self.0).finish()
             }
         }
 
         impl<K, V> $name<K, V> {
             #[inline]
-            pub(crate) fn from_erased(raw: ErasedPtr) -> Self {
+            pub(crate) fn from_erased(raw: ErasedPointer) -> Self {
                 Self(raw, PhantomData)
             }
 
             #[inline]
-            pub(crate) fn to_erased(self) -> ErasedPtr {
+            pub(crate) fn to_erased(self) -> ErasedPointer {
                 self.0
             }
 
@@ -166,142 +178,153 @@ macro_rules! define_node_ptr {
     };
 }
 
-define_node_ptr!(
+define_node_pointer!(
     /// Covariant, provenance-preserving pointer to a `LeafNode` heap block.
-    LeafPtr
+    LeafPointer
 );
 
-impl<K, V> LeafPtr<K, V> {
+impl<K, V> LeafPointer<K, V> {
     #[inline]
-    pub(crate) fn addr(self) -> usize {
+    pub(crate) fn address(self) -> usize {
         self.0.as_ptr() as usize
     }
 
     #[inline]
-    pub(crate) fn hdr_ptr(self) -> *mut LeafHeader<K, V> {
+    pub(crate) fn header_pointer(self) -> *mut LeafHeader<K, V> {
         self.base().cast::<LeafHeader<K, V>>()
     }
 
     #[inline]
-    pub(crate) fn keys_ptr(self) -> *mut K {
-        // SAFETY: `KEYS_OFFSET` is within the `LeafSpec::LAYOUT` allocation and aligned for `K`.
-        unsafe { self.base().add(LeafSpec::<K, V>::KEYS_OFFSET).cast::<K>() }
+    pub(crate) fn keys_pointer(self) -> *mut K {
+        // SAFETY: `KEYS_OFFSET` is within the `LeafLayout::LAYOUT` allocation and aligned for `K`.
+        unsafe { self.base().add(LeafLayout::<K, V>::KEYS_OFFSET).cast::<K>() }
     }
 
     #[inline]
-    pub(crate) fn vals_ptr(self) -> *mut V {
-        // SAFETY: `VALS_OFFSET` is within the `LeafSpec::LAYOUT` allocation and aligned for `V`.
-        unsafe { self.base().add(LeafSpec::<K, V>::VALS_OFFSET).cast::<V>() }
+    pub(crate) fn values_pointer(self) -> *mut V {
+        // SAFETY: `VALUES_OFFSET` is within the `LeafLayout::LAYOUT` allocation and aligned for `V`.
+        unsafe {
+            self.base()
+                .add(LeafLayout::<K, V>::VALUES_OFFSET)
+                .cast::<V>()
+        }
     }
 }
 
-define_node_ptr!(
+define_node_pointer!(
     /// Covariant, provenance-preserving pointer to a `BranchNode` heap block.
-    BranchPtr
+    BranchPointer
 );
 
-impl<K, V> BranchPtr<K, V> {
+impl<K, V> BranchPointer<K, V> {
     #[inline]
-    pub(crate) fn hdr_ptr(self) -> *mut BranchHeader {
+    pub(crate) fn header_pointer(self) -> *mut BranchHeader {
         self.base().cast::<BranchHeader>()
     }
 
     #[inline]
-    pub(crate) fn keys_ptr(self) -> *mut K {
-        // SAFETY: `KEYS_OFFSET` is within the `BranchSpec::LAYOUT` allocation and aligned for `K`.
-        unsafe { self.base().add(BranchSpec::<K, V>::KEYS_OFFSET).cast::<K>() }
+    pub(crate) fn keys_pointer(self) -> *mut K {
+        // SAFETY: `KEYS_OFFSET` is within the `BranchLayout::LAYOUT` allocation and aligned for `K`.
+        unsafe {
+            self.base()
+                .add(BranchLayout::<K, V>::KEYS_OFFSET)
+                .cast::<K>()
+        }
     }
 
     #[inline]
-    pub(crate) fn children_ptr(self) -> *mut ErasedPtr {
-        // SAFETY: `CHILDREN_OFFSET` is within the `BranchSpec::LAYOUT` allocation and aligned for `ErasedPtr`.
+    pub(crate) fn children_pointer(self) -> *mut ErasedPointer {
+        // SAFETY: `CHILDREN_OFFSET` is within the `BranchLayout::LAYOUT` allocation and aligned for `ErasedPointer`.
         unsafe {
             self.base()
-                .add(BranchSpec::<K, V>::CHILDREN_OFFSET)
-                .cast::<ErasedPtr>()
+                .add(BranchLayout::<K, V>::CHILDREN_OFFSET)
+                .cast::<ErasedPointer>()
         }
     }
 }
 
 /// Typed pointer to either a `LeafNode` or a `BranchNode`.
-pub(crate) enum NodePtr<K, V> {
-    Leaf(LeafPtr<K, V>),
-    Branch(BranchPtr<K, V>),
+pub(crate) enum NodePointer<K, V> {
+    Leaf(LeafPointer<K, V>),
+    Branch(BranchPointer<K, V>),
 }
 
-impl<K, V> Clone for NodePtr<K, V> {
+impl<K, V> Clone for NodePointer<K, V> {
     #[inline]
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<K, V> Copy for NodePtr<K, V> {}
+impl<K, V> Copy for NodePointer<K, V> {}
 
-impl<K, V> PartialEq for NodePtr<K, V> {
+impl<K, V> PartialEq for NodePointer<K, V> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.to_erased() == other.to_erased()
     }
 }
 
-impl<K, V> Eq for NodePtr<K, V> {}
+impl<K, V> Eq for NodePointer<K, V> {}
 
 /// Header placed at byte offset 0 of every `LeafNode` allocation.
 #[repr(C)]
 pub(crate) struct LeafHeader<K, V> {
-    pub(crate) len: u16,
-    pub(crate) prev: Option<LeafPtr<K, V>>,
-    pub(crate) next: Option<LeafPtr<K, V>>,
+    pub(crate) length: u16,
+    pub(crate) previous: Option<LeafPointer<K, V>>,
+    pub(crate) next: Option<LeafPointer<K, V>>,
 }
 
 /// Header placed at byte offset 0 of every `BranchNode` allocation.
 #[repr(C)]
 pub(crate) struct BranchHeader {
-    pub(crate) len: u16,
+    pub(crate) length: u16,
     pub(crate) height: u16,
 }
 
 /// Compile-time layout constants for a `LeafNode` block of `(K, V)`.
-pub(super) struct LeafSpec<K, V>(PhantomData<(K, V)>);
+pub(super) struct LeafLayout<K, V>(PhantomData<(K, V)>);
 
-impl<K, V> LeafSpec<K, V> {
-    pub(super) const CAP: usize = leaf_cap::<K, V>();
+impl<K, V> LeafLayout<K, V> {
+    pub(super) const CAPACITY: usize = leaf_capacity::<K, V>();
     pub(super) const KEYS_OFFSET: usize = align_up(size_of::<LeafHeader<K, V>>(), align_of::<K>());
-    pub(super) const VALS_OFFSET: usize = align_up(
-        Self::KEYS_OFFSET + Self::CAP * size_of::<K>(),
+    pub(super) const VALUES_OFFSET: usize = align_up(
+        Self::KEYS_OFFSET + Self::CAPACITY * size_of::<K>(),
         align_of::<V>(),
     );
-    const ALIGN: usize = max_usize(
+    const ALIGNMENT: usize = maximum_usize(
         align_of::<LeafHeader<K, V>>(),
-        max_usize(align_of::<K>(), align_of::<V>()),
+        maximum_usize(align_of::<K>(), align_of::<V>()),
     );
-    const SIZE: usize = align_up(Self::VALS_OFFSET + Self::CAP * size_of::<V>(), Self::ALIGN);
-    pub(super) const LAYOUT: Layout = match Layout::from_size_align(Self::SIZE, Self::ALIGN) {
+    const SIZE: usize = align_up(
+        Self::VALUES_OFFSET + Self::CAPACITY * size_of::<V>(),
+        Self::ALIGNMENT,
+    );
+    pub(super) const LAYOUT: Layout = match Layout::from_size_align(Self::SIZE, Self::ALIGNMENT) {
         Ok(layout) => layout,
         Err(_) => panic!("LeafNode layout overflow"),
     };
 }
 
 /// Compile-time layout constants for a `BranchNode` block of `(K, V)`.
-pub(super) struct BranchSpec<K, V>(PhantomData<(K, V)>);
+pub(super) struct BranchLayout<K, V>(PhantomData<(K, V)>);
 
-impl<K, V> BranchSpec<K, V> {
-    pub(super) const CAP: usize = branch_cap::<K>();
+impl<K, V> BranchLayout<K, V> {
+    pub(super) const CAPACITY: usize = branch_capacity::<K>();
     pub(super) const KEYS_OFFSET: usize = align_up(size_of::<BranchHeader>(), align_of::<K>());
     pub(super) const CHILDREN_OFFSET: usize = align_up(
-        Self::KEYS_OFFSET + Self::CAP * size_of::<K>(),
-        align_of::<ErasedPtr>(),
+        Self::KEYS_OFFSET + Self::CAPACITY * size_of::<K>(),
+        align_of::<ErasedPointer>(),
     );
-    const ALIGN: usize = max_usize(
+    const ALIGNMENT: usize = maximum_usize(
         align_of::<BranchHeader>(),
-        max_usize(align_of::<K>(), align_of::<ErasedPtr>()),
+        maximum_usize(align_of::<K>(), align_of::<ErasedPointer>()),
     );
     const SIZE: usize = align_up(
-        Self::CHILDREN_OFFSET + (Self::CAP + 1) * size_of::<ErasedPtr>(),
-        Self::ALIGN,
+        Self::CHILDREN_OFFSET + (Self::CAPACITY + 1) * size_of::<ErasedPointer>(),
+        Self::ALIGNMENT,
     );
-    pub(super) const LAYOUT: Layout = match Layout::from_size_align(Self::SIZE, Self::ALIGN) {
+    pub(super) const LAYOUT: Layout = match Layout::from_size_align(Self::SIZE, Self::ALIGNMENT) {
         Ok(layout) => layout,
         Err(_) => panic!("BranchNode layout overflow"),
     };
@@ -320,9 +343,9 @@ impl<T> Drop for SliceDropGuard<T> {
 }
 
 /// Helper guard ensuring a node heap block is deallocated even if dropping its elements panics.
-pub(super) struct BlockDeallocGuard(pub(super) *mut u8, pub(super) Layout);
+pub(super) struct BlockDeallocateGuard(pub(super) *mut u8, pub(super) Layout);
 
-impl Drop for BlockDeallocGuard {
+impl Drop for BlockDeallocateGuard {
     fn drop(&mut self) {
         // SAFETY: Caller passes a uniquely owned block allocated with `self.1`.
         unsafe {
@@ -332,33 +355,33 @@ impl Drop for BlockDeallocGuard {
 }
 
 /// Drops a uniquely owned `BranchNode` (separator keys + block) on scope exit.
-struct BranchDeallocGuard<K, V>(BranchPtr<K, V>);
+struct BranchDeallocateGuard<K, V>(BranchPointer<K, V>);
 
-impl<K, V> Drop for BranchDeallocGuard<K, V> {
+impl<K, V> Drop for BranchDeallocateGuard<K, V> {
     fn drop(&mut self) {
         // SAFETY: Caller transferred unique ownership of `self.0`.
         unsafe {
-            BranchNode::dealloc(self.0);
+            BranchNode::deallocate(self.0);
         }
     }
 }
 
 /// Drains `branch.children[next..end]` via `drop_child`, resuming through unwind if one panics.
 struct ChildRangeDrop<K, V> {
-    branch: BranchPtr<K, V>,
+    branch: BranchPointer<K, V>,
     next: usize,
     end: usize,
-    drop_child: unsafe fn(NodePtr<K, V>),
+    drop_child: unsafe fn(NodePointer<K, V>),
 }
 
 impl<K, V> ChildRangeDrop<K, V> {
     fn drain(&mut self) {
         while self.next < self.end {
-            let i = self.next;
+            let child_index = self.next;
             self.next += 1;
             // SAFETY: Caller guarantees `branch` and `children[next..end]` are uniquely owned.
             unsafe {
-                (self.drop_child)(BranchNode::child_at(self.branch, i));
+                (self.drop_child)(BranchNode::child_at(self.branch, child_index));
             }
         }
     }
@@ -370,28 +393,28 @@ impl<K, V> Drop for ChildRangeDrop<K, V> {
     }
 }
 
-impl<K, V> NodePtr<K, V> {
+impl<K, V> NodePointer<K, V> {
     #[inline]
-    pub(crate) fn to_erased(self) -> ErasedPtr {
+    pub(crate) fn to_erased(self) -> ErasedPointer {
         match self {
-            NodePtr::Leaf(p) => p.to_erased(),
-            NodePtr::Branch(p) => p.to_erased(),
+            NodePointer::Leaf(pointer) => pointer.to_erased(),
+            NodePointer::Branch(pointer) => pointer.to_erased(),
         }
     }
 
     #[inline]
-    pub(crate) fn unwrap_leaf(self) -> LeafPtr<K, V> {
+    pub(crate) fn unwrap_leaf(self) -> LeafPointer<K, V> {
         match self {
-            NodePtr::Leaf(p) => p,
-            NodePtr::Branch(_) => unreachable!("expected LeafNode child"),
+            NodePointer::Leaf(pointer) => pointer,
+            NodePointer::Branch(_) => unreachable!("expected LeafNode child"),
         }
     }
 
     #[inline]
-    pub(crate) fn unwrap_branch(self) -> BranchPtr<K, V> {
+    pub(crate) fn unwrap_branch(self) -> BranchPointer<K, V> {
         match self {
-            NodePtr::Branch(p) => p,
-            NodePtr::Leaf(_) => unreachable!("expected BranchNode child"),
+            NodePointer::Branch(pointer) => pointer,
+            NodePointer::Leaf(_) => unreachable!("expected BranchNode child"),
         }
     }
 
@@ -402,12 +425,12 @@ impl<K, V> NodePtr<K, V> {
     pub(crate) unsafe fn drop_subtree(self) {
         match self {
             // SAFETY: `leaf` is uniquely owned.
-            NodePtr::Leaf(leaf) => unsafe { LeafNode::dealloc(leaf) },
-            NodePtr::Branch(branch) => {
+            NodePointer::Leaf(leaf) => unsafe { LeafNode::deallocate(leaf) },
+            NodePointer::Branch(branch) => {
                 // Declared first so it drops LAST — after `children` finishes draining.
-                let _free_branch = BranchDeallocGuard(branch);
+                let _free_branch = BranchDeallocateGuard(branch);
                 // SAFETY: `branch` is valid and uniquely owned.
-                let end = unsafe { BranchNode::len(branch) + 1 };
+                let end = unsafe { BranchNode::length(branch) + 1 };
                 let mut children = ChildRangeDrop {
                     branch,
                     next: 0,
@@ -425,15 +448,15 @@ impl<K, V> NodePtr<K, V> {
     /// # Safety
     /// `self` must be the unique owning root of a valid subtree whose `BranchNode`s are not aliased.
     pub(crate) unsafe fn free_branches_only(self) {
-        let NodePtr::Branch(branch) = self else {
+        let NodePointer::Branch(branch) = self else {
             return;
         };
         // Declared first so it drops LAST — after `children` finishes draining.
-        let _free_branch = BranchDeallocGuard(branch);
+        let _free_branch = BranchDeallocateGuard(branch);
         // SAFETY: `branch` is valid and uniquely owned.
         if unsafe { BranchNode::height(branch) } > 1 {
             // SAFETY: `branch` is valid and uniquely owned.
-            let end = unsafe { BranchNode::len(branch) + 1 };
+            let end = unsafe { BranchNode::length(branch) + 1 };
             let mut children = ChildRangeDrop {
                 branch,
                 next: 0,

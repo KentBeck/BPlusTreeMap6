@@ -52,7 +52,7 @@ impl<K, V> BPlusTreeMap<K, V> {
     #[must_use]
     #[inline]
     pub fn len(&self) -> usize {
-        self.storage.len()
+        self.storage.length()
     }
 
     /// Returns `true` if the map contains no elements.
@@ -75,21 +75,21 @@ impl<K, V> BPlusTreeMap<K, V> {
         K: Borrow<Q> + Ord,
         Q: Ord + ?Sized,
     {
-        let (leaf, res) = search_leaf_in(&self.storage, key)?;
-        let idx = res.ok()?;
-        Some(leaf.val_at(idx))
+        let (leaf, position) = search_leaf_in(&self.storage, key)?;
+        let index = position.ok()?;
+        Some(leaf.value_at(index))
     }
 
     /// Returns the key-value pair corresponding to the supplied key.
     #[must_use]
-    pub fn get_key_value<Q>(&self, k: &Q) -> Option<(&K, &V)>
+    pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
     where
         K: Borrow<Q> + Ord,
         Q: Ord + ?Sized,
     {
-        let (leaf, res) = search_leaf_in(&self.storage, k)?;
-        let idx = res.ok()?;
-        Some(leaf.kv_at(idx))
+        let (leaf, position) = search_leaf_in(&self.storage, key)?;
+        let index = position.ok()?;
+        Some(leaf.entry_at(index))
     }
 
     /// Returns `true` if the map contains a value for the specified key.
@@ -109,9 +109,11 @@ impl<K, V> BPlusTreeMap<K, V> {
         K: Borrow<Q> + Ord,
         Q: Ord + ?Sized,
     {
-        let (leaf, res) = self.storage.leaf_mut_with(|s| search_leaf_in(s, key))?;
-        let idx = res.ok()?;
-        Some(leaf.into_val_mut(idx))
+        let (leaf, position) = self
+            .storage
+            .mutable_leaf_with(|storage| search_leaf_in(storage, key))?;
+        let index = position.ok()?;
+        Some(leaf.into_mutable_value(index))
     }
 
     /// Returns the first key-value pair in the map. The key in this pair is the minimum key
@@ -119,7 +121,7 @@ impl<K, V> BPlusTreeMap<K, V> {
     #[must_use]
     pub fn first_key_value(&self) -> Option<(&K, &V)> {
         let leaf = self.storage.first_leaf()?;
-        Some(leaf.kv_at(0))
+        Some(leaf.entry_at(0))
     }
 
     /// Returns the last key-value pair in the map. The key in this pair is the maximum key
@@ -127,7 +129,7 @@ impl<K, V> BPlusTreeMap<K, V> {
     #[must_use]
     pub fn last_key_value(&self) -> Option<(&K, &V)> {
         let leaf = self.storage.last_leaf()?;
-        Some(leaf.kv_at(leaf.len() - 1))
+        Some(leaf.entry_at(leaf.length() - 1))
     }
 
     /// Inserts a key-value pair into the map.
@@ -150,7 +152,7 @@ impl<K, V> BPlusTreeMap<K, V> {
         K: Borrow<Q> + Ord + Clone,
         Q: Ord + ?Sized,
     {
-        self.remove_entry(key).map(|(_, v)| v)
+        self.remove_entry(key).map(|(_, value)| value)
     }
 
     /// Removes a key from the map, returning the stored key and value if the key
@@ -160,7 +162,8 @@ impl<K, V> BPlusTreeMap<K, V> {
         K: Borrow<Q> + Ord + Clone,
         Q: Ord + ?Sized,
     {
-        self.storage.remove_by_cmp(|k| k.borrow().cmp(key))
+        self.storage
+            .remove_by_comparator(|candidate| candidate.borrow().cmp(key))
     }
 
     /// Removes and returns the first element in the map.
@@ -219,8 +222,8 @@ impl<K: Clone, V: Clone> Clone for BPlusTreeMap<K, V> {
 }
 
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for BPlusTreeMap<K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map().entries(self.iter()).finish()
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_map().entries(self.iter()).finish()
     }
 }
 
@@ -249,8 +252,8 @@ impl<K: Ord, V: Ord> Ord for BPlusTreeMap<K, V> {
 impl<K: Hash, V: Hash> Hash for BPlusTreeMap<K, V> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.len().hash(state);
-        for elt in self {
-            elt.hash(state);
+        for element in self {
+            element.hash(state);
         }
     }
 }
@@ -274,26 +277,26 @@ where
 }
 
 impl<K: Ord + Clone, V, const N: usize> From<[(K, V); N]> for BPlusTreeMap<K, V> {
-    fn from(arr: [(K, V); N]) -> Self {
-        Self::from_iter(arr)
+    fn from(array: [(K, V); N]) -> Self {
+        Self::from_iter(array)
     }
 }
 
 impl<K: Ord + Clone, V> FromIterator<(K, V)> for BPlusTreeMap<K, V> {
-    fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
-        let mut iter = iter.into_iter();
+    fn from_iter<T: IntoIterator<Item = (K, V)>>(iterable: T) -> Self {
+        let mut iterator = iterable.into_iter();
         let mut builder = BulkBuilder::new();
 
-        while let Some((k, v)) = iter.next() {
-            if let Err((k, v)) = builder.try_push_sorted(k, v) {
+        while let Some((key, value)) = iterator.next() {
+            if let Err((key, value)) = builder.try_push_sorted(key, value) {
                 // Input is not purely ascending; finish the sorted prefix in O(log N) and
                 // insert the out-of-order key plus any remaining items normally.
                 let mut map = Self {
                     storage: builder.finish(),
                 };
-                map.insert(k, v);
-                for (rk, rv) in iter {
-                    map.insert(rk, rv);
+                map.insert(key, value);
+                for (remaining_key, remaining_value) in iterator {
+                    map.insert(remaining_key, remaining_value);
                 }
                 return map;
             }
@@ -307,18 +310,18 @@ impl<K: Ord + Clone, V> FromIterator<(K, V)> for BPlusTreeMap<K, V> {
 
 impl<K: Ord + Clone, V> Extend<(K, V)> for BPlusTreeMap<K, V> {
     #[inline]
-    fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
-        for (k, v) in iter {
-            self.insert(k, v);
+    fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iterable: T) {
+        for (key, value) in iterable {
+            self.insert(key, value);
         }
     }
 }
 
 impl<'a, K: Ord + Copy, V: Copy> Extend<(&'a K, &'a V)> for BPlusTreeMap<K, V> {
     #[inline]
-    fn extend<T: IntoIterator<Item = (&'a K, &'a V)>>(&mut self, iter: T) {
-        for (&k, &v) in iter {
-            self.insert(k, v);
+    fn extend<T: IntoIterator<Item = (&'a K, &'a V)>>(&mut self, iterable: T) {
+        for (&key, &value) in iterable {
+            self.insert(key, value);
         }
     }
 }

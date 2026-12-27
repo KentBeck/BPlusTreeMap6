@@ -7,7 +7,7 @@ use core::iter::FusedIterator;
 use core::ops::{Bound, RangeBounds};
 
 use crate::map::BPlusTreeMap;
-use crate::node::{BulkBuilder, LeafMut};
+use crate::node::{BulkBuilder, MutableLeaf};
 use crate::range::{resolve_start_bound, validate_range_bounds};
 
 /// An iterator produced by calling [`BPlusTreeMap::extract_if`].
@@ -16,16 +16,16 @@ where
     K: Ord + Clone,
     F: FnMut(&K, &mut V) -> bool,
 {
-    curr: Option<(LeafMut<'a, K, V>, usize)>,
-    pred: F,
+    current: Option<(MutableLeaf<'a, K, V>, usize)>,
+    predicate: F,
     end_bound: Bound<K>,
 }
 
 impl<K: fmt::Debug + Ord + Clone, V: fmt::Debug, F: FnMut(&K, &mut V) -> bool> fmt::Debug
     for ExtractIf<'_, K, V, F>
 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ExtractIf").finish_non_exhaustive()
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("ExtractIf").finish_non_exhaustive()
     }
 }
 
@@ -35,11 +35,11 @@ where
     F: FnMut(&K, &mut V) -> bool,
 {
     #[inline]
-    fn key_in_end_bound(&self, k: &K) -> bool {
+    fn key_in_end_bound(&self, key: &K) -> bool {
         match &self.end_bound {
             Bound::Unbounded => true,
-            Bound::Included(end) => k <= end,
-            Bound::Excluded(end) => k < end,
+            Bound::Included(end) => key <= end,
+            Bound::Excluded(end) => key < end,
         }
     }
 }
@@ -53,22 +53,22 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let (mut leaf, idx) = self.curr.take()?;
+            let (mut leaf, index) = self.current.take()?;
 
             let should_extract = {
-                let (k, v) = leaf.kv_mut_at(idx);
-                if !self.key_in_end_bound(k) {
+                let (key, value) = leaf.mutable_entry_at(index);
+                if !self.key_in_end_bound(key) {
                     return None;
                 }
-                (self.pred)(k, v)
+                (self.predicate)(key, value)
             };
 
             if should_extract {
-                let (kv, next_pos) = leaf.remove_with_next(idx);
-                self.curr = next_pos;
-                return Some(kv);
+                let (entry, next_position) = leaf.remove_with_next(index);
+                self.current = next_position;
+                return Some(entry);
             } else {
-                self.curr = leaf.advance_slot(idx);
+                self.current = leaf.advance_slot(index);
             }
         }
     }
@@ -88,7 +88,7 @@ impl<K, V> BPlusTreeMap<K, V> {
     /// If the closure returns `true`, the element is removed from the map and yielded.
     /// If the closure returns `false`, or panics, the element remains in the map and will not
     /// be yielded.
-    pub fn extract_if<F, R>(&mut self, range: R, pred: F) -> ExtractIf<'_, K, V, F>
+    pub fn extract_if<F, R>(&mut self, range: R, predicate: F) -> ExtractIf<'_, K, V, F>
     where
         K: Ord + Clone,
         R: RangeBounds<K>,
@@ -98,31 +98,31 @@ impl<K, V> BPlusTreeMap<K, V> {
 
         let end_bound = match range.end_bound() {
             Bound::Unbounded => Bound::Unbounded,
-            Bound::Included(k) => Bound::Included(k.clone()),
-            Bound::Excluded(k) => Bound::Excluded(k.clone()),
+            Bound::Included(key) => Bound::Included(key.clone()),
+            Bound::Excluded(key) => Bound::Excluded(key.clone()),
         };
 
-        let curr = self
+        let current = self
             .storage
-            .leaf_mut_with(|s| resolve_start_bound(s, range.start_bound()));
+            .mutable_leaf_with(|storage| resolve_start_bound(storage, range.start_bound()));
 
         ExtractIf {
-            curr,
-            pred,
+            current,
+            predicate,
             end_bound,
         }
     }
 
     /// Retains only the elements specified by the predicate.
     ///
-    /// In other words, remove all pairs `(k, v)` for which `f(&k, &mut v)` returns `false`.
-    /// The elements are visited in ascending key order.
-    pub fn retain<F>(&mut self, mut f: F)
+    /// In other words, remove all pairs `(key, value)` for which `predicate(&key, &mut value)`
+    /// returns `false`. The elements are visited in ascending key order.
+    pub fn retain<F>(&mut self, mut predicate: F)
     where
         K: Ord + Clone,
         F: FnMut(&K, &mut V) -> bool,
     {
-        for _ in self.extract_if(.., |k, v| !f(k, v)) {}
+        for _ in self.extract_if(.., |key, value| !predicate(key, value)) {}
     }
 
     /// Splits the collection into two at the given key in $O(\log N)$ structural work.
@@ -143,7 +143,7 @@ impl<K, V> BPlusTreeMap<K, V> {
     /// If a key from `other` is already present in `self`, the respective value from `self`
     /// will be overwritten with the respective value from `other`.
     ///
-    /// Uses $O(\log N)$ structural [`TreeStorage::join`] when key ranges are disjoint, direct
+    /// Uses $O(\log N)$ structural `TreeStorage::join` when key ranges are disjoint, direct
     /// insertion when `other` is tiny relative to `self`, and an $O(N + M)$ streaming sorted
     /// merge otherwise.
     pub fn append(&mut self, other: &mut Self)
@@ -159,22 +159,22 @@ impl<K, V> BPlusTreeMap<K, V> {
         }
 
         // Fast path 1: completely disjoint key ranges -> O(log N) structural tree join!
-        let self_last_lt_other_first = self
+        let self_last_before_other_first = self
             .last_key_value()
             .zip(other.first_key_value())
-            .is_some_and(|((sl, _), (of, _))| sl < of);
-        if self_last_lt_other_first {
+            .is_some_and(|((self_last, _), (other_first, _))| self_last < other_first);
+        if self_last_before_other_first {
             let left = core::mem::take(self).storage;
             let right = core::mem::take(other).storage;
             self.storage = left.join(right);
             return;
         }
 
-        let other_last_lt_self_first = other
+        let other_last_before_self_first = other
             .last_key_value()
             .zip(self.first_key_value())
-            .is_some_and(|((ol, _), (sf, _))| ol < sf);
-        if other_last_lt_self_first {
+            .is_some_and(|((other_last, _), (self_first, _))| other_last < self_first);
+        if other_last_before_self_first {
             let left = core::mem::take(other).storage;
             let right = core::mem::take(self).storage;
             self.storage = left.join(right);
@@ -184,49 +184,49 @@ impl<K, V> BPlusTreeMap<K, V> {
         // Fast path 2: tiny `other` into large `self` -> direct insertion avoids rebuilding `self`.
         if other.len() * 8 < self.len() {
             let other_owned = core::mem::take(other);
-            for (k, v) in other_owned {
-                self.insert(k, v);
+            for (key, value) in other_owned {
+                self.insert(key, value);
             }
             return;
         }
 
         // General overlapping merge: linear O(N + M) sorted stream directly into BulkBuilder.
-        let mut iter_a = core::mem::take(self).into_iter().peekable();
-        let mut iter_b = core::mem::take(other).into_iter().peekable();
+        let mut left_iterator = core::mem::take(self).into_iter().peekable();
+        let mut right_iterator = core::mem::take(other).into_iter().peekable();
         let mut builder = BulkBuilder::new();
 
         loop {
-            let ord = match (iter_a.peek(), iter_b.peek()) {
-                (Some((ka, _)), Some((kb, _))) => ka.cmp(kb),
+            let ordering = match (left_iterator.peek(), right_iterator.peek()) {
+                (Some((left_key, _)), Some((right_key, _))) => left_key.cmp(right_key),
                 (Some(_), None) => {
-                    for (k, v) in iter_a {
-                        builder.push_ascending(k, v);
+                    for (key, value) in left_iterator {
+                        builder.push_ascending(key, value);
                     }
                     break;
                 }
                 (None, Some(_)) => {
-                    for (k, v) in iter_b {
-                        builder.push_ascending(k, v);
+                    for (key, value) in right_iterator {
+                        builder.push_ascending(key, value);
                     }
                     break;
                 }
                 (None, None) => break,
             };
 
-            match ord {
+            match ordering {
                 Ordering::Less => {
-                    let (k, v) = iter_a.next().unwrap();
-                    builder.push_ascending(k, v);
+                    let (key, value) = left_iterator.next().unwrap();
+                    builder.push_ascending(key, value);
                 }
                 Ordering::Greater => {
-                    let (k, v) = iter_b.next().unwrap();
-                    builder.push_ascending(k, v);
+                    let (key, value) = right_iterator.next().unwrap();
+                    builder.push_ascending(key, value);
                 }
                 Ordering::Equal => {
                     // Match `std::collections::BTreeMap::append`: keep `self`'s key, `other`'s value.
-                    let (k_self, _v_self) = iter_a.next().unwrap();
-                    let (_k_other, v_other) = iter_b.next().unwrap();
-                    builder.push_ascending(k_self, v_other);
+                    let (self_key, _self_value) = left_iterator.next().unwrap();
+                    let (_other_key, other_value) = right_iterator.next().unwrap();
+                    builder.push_ascending(self_key, other_value);
                 }
             }
         }

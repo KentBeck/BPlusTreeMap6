@@ -5,29 +5,30 @@
 
 use core::cmp::Ordering;
 
-use super::handles::{LeafMut, RemovedInPlace};
-use super::raw::{
-    BranchNode, BranchPtr, ErasedPtr, LeafNode, LeafPtr, NodePtr, branch_min, leaf_cap, leaf_min,
-};
 use super::TreeStorage;
+use super::handles::{MutableLeaf, RemovedInPlace};
+use super::raw::{
+    BranchNode, BranchPointer, ErasedPointer, LeafNode, LeafPointer, NodePointer, branch_minimum,
+    leaf_capacity, leaf_minimum,
+};
 use crate::search::{search_branch_child, search_leaf_keys};
 
 /// Internal result of recursive `insert_node`.
-enum InsertRes<K, V> {
+enum InsertResult<K, V> {
     /// Key was already present; value replaced in place and old value returned.
     Replaced(V),
-    /// Key was inserted without splitting this subtree; returns final `(leaf, slot_idx)`.
-    Inserted(LeafPtr<K, V>, usize),
-    /// This subtree split into `(self, sep, right)`; returns final `(leaf, slot_idx)`.
+    /// Key was inserted without splitting this subtree; returns final `(leaf, slot_index)`.
+    Inserted(LeafPointer<K, V>, usize),
+    /// This subtree split into `(self, separator, right)`; returns final `(leaf, slot_index)`.
     Split {
-        sep: K,
-        right: NodePtr<K, V>,
-        loc: (LeafPtr<K, V>, usize),
+        separator: K,
+        right: NodePointer<K, V>,
+        location: (LeafPointer<K, V>, usize),
     },
 }
 
 impl<K, V> TreeStorage<K, V> {
-    /// Inserts `(key, value)` recursively into this tree, returning `Some(old_val)` if `key`
+    /// Inserts `(key, value)` recursively into this tree, returning `Some(old_value)` if `key`
     /// already existed or `None` if a new entry was inserted.
     ///
     /// Note on potential optimization: a flat non-recursive fast path for overwrites and non-full
@@ -47,18 +48,20 @@ impl<K, V> TreeStorage<K, V> {
         let height = self.height;
         // SAFETY: `root` is a valid tree of height `height` uniquely owned by `self`.
         match unsafe { insert_node(self, root.to_erased(), height, key, value) } {
-            InsertRes::Replaced(old) => Some(old),
-            InsertRes::Inserted(_, _) => None,
-            InsertRes::Split { sep, right, .. } => {
-                grow_root(self, root, sep, right);
+            InsertResult::Replaced(old) => Some(old),
+            InsertResult::Inserted(_, _) => None,
+            InsertResult::Split {
+                separator, right, ..
+            } => {
+                grow_root(self, root, separator, right);
                 None
             }
         }
     }
 
     /// Inserts a key known to be vacant (e.g. from `VacantEntry::insert_entry` when the target
-    /// leaf is full) recursively into this tree, returning the final `(LeafMut, slot_idx)`.
-    pub(crate) fn insert_vacant(&mut self, key: K, value: V) -> (LeafMut<'_, K, V>, usize)
+    /// leaf is full) recursively into this tree, returning the final `(MutableLeaf, slot_index)`.
+    pub(crate) fn insert_vacant(&mut self, key: K, value: V) -> (MutableLeaf<'_, K, V>, usize)
     where
         K: Ord + Clone,
     {
@@ -68,39 +71,44 @@ impl<K, V> TreeStorage<K, V> {
 
         let height = self.height;
         // SAFETY: `root` is a valid tree of height `height` uniquely owned by `self`.
-        let (leaf, idx) = match unsafe { insert_node(self, root.to_erased(), height, key, value) } {
-            InsertRes::Replaced(_) => unreachable!("insert_vacant called with existing key"),
-            InsertRes::Inserted(leaf, idx) => (leaf, idx),
-            InsertRes::Split { sep, right, loc } => {
-                grow_root(self, root, sep, right);
-                loc
+        let (leaf, index) = match unsafe { insert_node(self, root.to_erased(), height, key, value) }
+        {
+            InsertResult::Replaced(_) => unreachable!("insert_vacant called with existing key"),
+            InsertResult::Inserted(leaf, index) => (leaf, index),
+            InsertResult::Split {
+                separator,
+                right,
+                location,
+            } => {
+                grow_root(self, root, separator, right);
+                location
             }
         };
-        (LeafMut::from_raw(self, leaf), idx)
+        (MutableLeaf::from_raw(self, leaf), index)
     }
 
-    /// Removes the entry matching `cmp` recursively from this tree, returning `(K, V)` if found.
-    pub(crate) fn remove_by_cmp<F: Fn(&K) -> Ordering>(&mut self, cmp: F) -> Option<(K, V)>
+    /// Removes the entry matching `compare` recursively from this tree, returning `(K, V)` if found.
+    pub(crate) fn remove_by_comparator<F: Fn(&K) -> Ordering>(&mut self, compare: F) -> Option<(K, V)>
     where
         K: Clone,
     {
-        remove_with_guide(self, &ByCmp(cmp)).map(|r| r.kv)
+        remove_with_guide(self, &ByComparator(compare)).map(|removed| removed.entry)
     }
 
-    /// Removes the entry matching `cmp` recursively from this tree, returning both `(K, V)` and
+    /// Removes the entry matching `compare` recursively from this tree, returning both `(K, V)` and
     /// the immediate post-rebalance successor slot if one exists.
     pub(crate) fn remove_with_next<F: Fn(&K) -> Ordering>(
         &mut self,
-        cmp: F,
+        compare: F,
     ) -> Option<RemovedInPlace<'_, K, V>>
     where
         K: Clone,
     {
-        let removed = remove_with_guide(self, &ByCmp(cmp))?;
+        let removed = remove_with_guide(self, &ByComparator(compare))?;
         let next = removed
             .next
-            .map(|(ptr, idx)| (LeafMut::from_raw(self, ptr), idx));
-        Some((removed.kv, next))
+            .map(|(leaf, index)| (MutableLeaf::from_raw(self, leaf), index));
+        Some((removed.entry, next))
     }
 
     /// Removes and returns the minimum `(K, V)` entry recursively from this tree.
@@ -108,7 +116,7 @@ impl<K, V> TreeStorage<K, V> {
     where
         K: Clone,
     {
-        remove_with_guide(self, &FirstEntry).map(|r| r.kv)
+        remove_with_guide(self, &FirstEntry).map(|removed| removed.entry)
     }
 
     /// Removes and returns the maximum `(K, V)` entry recursively from this tree.
@@ -116,21 +124,21 @@ impl<K, V> TreeStorage<K, V> {
     where
         K: Clone,
     {
-        remove_with_guide(self, &LastEntry).map(|r| r.kv)
+        remove_with_guide(self, &LastEntry).map(|removed| removed.entry)
     }
 }
 
 #[cold]
 fn grow_root<K, V>(
     storage: &mut TreeStorage<K, V>,
-    left: NodePtr<K, V>,
-    sep: K,
-    right: NodePtr<K, V>,
+    left: NodePointer<K, V>,
+    separator: K,
+    right: NodePointer<K, V>,
 ) {
     storage.height += 1;
     // SAFETY: `left` and `right` are valid roots of the two halves at `height - 1`.
-    let new_root = unsafe { BranchNode::new_root(storage.height as u16, left, sep, right) };
-    storage.root = Some(NodePtr::Branch(new_root));
+    let new_root = unsafe { BranchNode::new_root(storage.height as u16, left, separator, right) };
+    storage.root = Some(NodePointer::Branch(new_root));
 }
 
 /// Recursively inserts `(key, value)` into the subtree rooted at `raw` (at `height`).
@@ -140,42 +148,46 @@ fn grow_root<K, V>(
 /// `BranchNode`) uniquely owned by `storage`.
 unsafe fn insert_node<K: Ord + Clone, V>(
     storage: &mut TreeStorage<K, V>,
-    raw: ErasedPtr,
+    raw: ErasedPointer,
     height: usize,
     key: K,
     value: V,
-) -> InsertRes<K, V> {
+) -> InsertResult<K, V> {
     if height == 0 {
-        let leaf = LeafPtr::<K, V>::from_erased(raw);
+        let leaf = LeafPointer::<K, V>::from_erased(raw);
         // SAFETY: `leaf` is a valid `LeafNode` uniquely accessible via `storage`.
         unsafe {
             match search_leaf_keys(LeafNode::keys(leaf), &key) {
-                Ok(idx) => InsertRes::Replaced(LeafNode::replace_val(leaf, idx, value)),
-                Err(idx) => {
+                Ok(index) => InsertResult::Replaced(LeafNode::replace_value(leaf, index, value)),
+                Err(index) => {
                     if !LeafNode::is_full(leaf) {
-                        LeafNode::insert_at(leaf, idx, key, value);
-                        storage.len += 1;
-                        InsertRes::Inserted(leaf, idx)
+                        LeafNode::insert_at(leaf, index, key, value);
+                        storage.length += 1;
+                        InsertResult::Inserted(leaf, index)
                     } else {
-                        split_leaf_and_insert(storage, leaf, idx, key, value)
+                        split_leaf_and_insert(storage, leaf, index, key, value)
                     }
                 }
             }
         }
     } else {
-        let branch = BranchPtr::<K, V>::from_erased(raw);
+        let branch = BranchPointer::<K, V>::from_erased(raw);
         // SAFETY: `branch` is a valid `BranchNode` at `height >= 1`.
-        let (child_idx, child_raw) = unsafe {
-            let idx = search_branch_child(BranchNode::keys(branch), &key);
-            let child = *branch.children_ptr().add(idx);
-            (idx, child)
+        let (child_index, child_raw) = unsafe {
+            let index = search_branch_child(BranchNode::keys(branch), &key);
+            let child = *branch.children_pointer().add(index);
+            (index, child)
         };
 
         // SAFETY: `child_raw` is a valid node at `height - 1` uniquely owned by `storage`.
         match unsafe { insert_node(storage, child_raw, height - 1, key, value) } {
-            InsertRes::Split { sep, right, loc } => {
+            InsertResult::Split {
+                separator,
+                right,
+                location,
+            } => {
                 // SAFETY: `branch` is still valid and exclusively accessible.
-                unsafe { insert_split_into_branch(branch, child_idx, sep, right, loc) }
+                unsafe { insert_split_into_branch(branch, child_index, separator, right, location) }
             }
             other => other,
         }
@@ -185,51 +197,51 @@ unsafe fn insert_node<K: Ord + Clone, V>(
 #[cold]
 unsafe fn split_leaf_and_insert<K: Clone, V>(
     storage: &mut TreeStorage<K, V>,
-    leaf: LeafPtr<K, V>,
-    idx: usize,
+    leaf: LeafPointer<K, V>,
+    index: usize,
     key: K,
     value: V,
-) -> InsertRes<K, V> {
+) -> InsertResult<K, V> {
     // SAFETY: Caller guarantees `leaf` is full and exclusively accessible.
-    let (sep, right_leaf) = unsafe { LeafNode::split_and_insert(leaf, idx, key, value) };
+    let (separator, right_leaf) = unsafe { LeafNode::split_and_insert(leaf, index, key, value) };
     if storage.last_leaf == Some(leaf) {
         storage.last_leaf = Some(right_leaf);
     }
-    storage.len += 1;
+    storage.length += 1;
 
-    let split_at = leaf_cap::<K, V>() / 2;
-    let loc = if idx < split_at {
-        (leaf, idx)
+    let split_at = leaf_capacity::<K, V>() / 2;
+    let location = if index < split_at {
+        (leaf, index)
     } else {
-        (right_leaf, idx - split_at)
+        (right_leaf, index - split_at)
     };
-    InsertRes::Split {
-        sep,
-        right: NodePtr::Leaf(right_leaf),
-        loc,
+    InsertResult::Split {
+        separator,
+        right: NodePointer::Leaf(right_leaf),
+        location,
     }
 }
 
 #[cold]
 unsafe fn insert_split_into_branch<K, V>(
-    branch: BranchPtr<K, V>,
-    child_idx: usize,
-    sep: K,
-    right: NodePtr<K, V>,
-    loc: (LeafPtr<K, V>, usize),
-) -> InsertRes<K, V> {
+    branch: BranchPointer<K, V>,
+    child_index: usize,
+    separator: K,
+    right: NodePointer<K, V>,
+    location: (LeafPointer<K, V>, usize),
+) -> InsertResult<K, V> {
     // SAFETY: Caller guarantees `branch` and `right` are exclusively accessible.
     unsafe {
         if !BranchNode::is_full(branch) {
-            BranchNode::insert_at(branch, child_idx, sep, right);
-            InsertRes::Inserted(loc.0, loc.1)
+            BranchNode::insert_at(branch, child_index, separator, right);
+            InsertResult::Inserted(location.0, location.1)
         } else {
             let (promoted, right_branch) =
-                BranchNode::split_and_insert(branch, child_idx, sep, right);
-            InsertRes::Split {
-                sep: promoted,
-                right: NodePtr::Branch(right_branch),
-                loc,
+                BranchNode::split_and_insert(branch, child_index, separator, right);
+            InsertResult::Split {
+                separator: promoted,
+                right: NodePointer::Branch(right_branch),
+                location,
             }
         }
     }
@@ -245,19 +257,19 @@ trait RemoveGuide<K> {
     fn leaf_slot(&self, keys: &[K]) -> Option<usize>;
 }
 
-struct ByCmp<F>(F);
+struct ByComparator<F>(F);
 
-impl<K, F: Fn(&K) -> Ordering> RemoveGuide<K> for ByCmp<F> {
+impl<K, F: Fn(&K) -> Ordering> RemoveGuide<K> for ByComparator<F> {
     #[inline]
     fn branch_child(&self, keys: &[K]) -> usize {
-        keys.partition_point(|k| (self.0)(k) != Ordering::Greater)
+        keys.partition_point(|key| (self.0)(key) != Ordering::Greater)
     }
 
     #[inline]
     fn leaf_slot(&self, keys: &[K]) -> Option<usize> {
-        let idx = keys.partition_point(|k| (self.0)(k) == Ordering::Less);
-        if idx < keys.len() && (self.0)(&keys[idx]) == Ordering::Equal {
-            Some(idx)
+        let index = keys.partition_point(|key| (self.0)(key) == Ordering::Less);
+        if index < keys.len() && (self.0)(&keys[index]) == Ordering::Equal {
+            Some(index)
         } else {
             None
         }
@@ -292,21 +304,21 @@ impl<K> RemoveGuide<K> for LastEntry {
     }
 }
 
-/// Raw `(leaf, slot_idx)` location used internally during recursive mutations.
-type RawLeafSlot<K, V> = (LeafPtr<K, V>, usize);
+/// Raw `(leaf, slot_index)` location used internally during recursive mutations.
+type RawLeafSlot<K, V> = (LeafPointer<K, V>, usize);
 
 /// Removed entry paired with its post-rebalance successor leaf slot (if any).
 struct Removed<K, V> {
-    kv: (K, V),
+    entry: (K, V),
     next: Option<RawLeafSlot<K, V>>,
 }
 
 /// Internal result of recursive `remove_node`.
 struct RemoveOutcome<K, V> {
-    kv: (K, V),
+    entry: (K, V),
     next: Option<RawLeafSlot<K, V>>,
     underflow: bool,
-    removed_idx: usize,
+    removed_index: usize,
 }
 
 /// Shared recursive removal entry point for key lookup, `pop_first`, `pop_last`, and `ExtractIf`.
@@ -321,33 +333,33 @@ fn remove_with_guide<K: Clone, V, G: RemoveGuide<K>>(
         let leaf = root.unwrap_leaf();
         // SAFETY: `leaf` is the valid root `LeafNode` uniquely owned by `storage`.
         unsafe {
-            let idx = guide.leaf_slot(LeafNode::keys(leaf))?;
-            let kv = LeafNode::remove_at(leaf, idx);
-            storage.len -= 1;
-            let new_len = LeafNode::len(leaf);
-            let next = if new_len == 0 {
+            let index = guide.leaf_slot(LeafNode::keys(leaf))?;
+            let entry = LeafNode::remove_at(leaf, index);
+            storage.length -= 1;
+            let new_length = LeafNode::length(leaf);
+            let next = if new_length == 0 {
                 storage.root = None;
                 storage.first_leaf = None;
                 storage.last_leaf = None;
                 storage.height = 0;
-                LeafNode::dealloc(leaf);
+                LeafNode::deallocate(leaf);
                 None
-            } else if idx < new_len {
-                Some((leaf, idx))
+            } else if index < new_length {
+                Some((leaf, index))
             } else {
                 None
             };
-            return Some(Removed { kv, next });
+            return Some(Removed { entry, next });
         }
     }
 
     // SAFETY: `root` is a valid `BranchNode` at `height >= 1` uniquely owned by `storage`.
-    let out = unsafe { remove_node(storage, root.to_erased(), height, guide) }?;
-    if out.underflow {
+    let outcome = unsafe { remove_node(storage, root.to_erased(), height, guide) }?;
+    if outcome.underflow {
         let root_branch = root.unwrap_branch();
         // SAFETY: `root_branch` is the valid root `BranchNode` uniquely owned by `storage`.
         unsafe {
-            if BranchNode::len(root_branch) == 0 {
+            if BranchNode::length(root_branch) == 0 {
                 #[cfg(feature = "delete_profile")]
                 {
                     storage.delete_profile.root_collapses += 1;
@@ -355,13 +367,13 @@ fn remove_with_guide<K: Clone, V, G: RemoveGuide<K>>(
                 let only_child = BranchNode::child_at(root_branch, 0);
                 storage.root = Some(only_child);
                 storage.height -= 1;
-                BranchNode::dealloc(root_branch);
+                BranchNode::deallocate(root_branch);
             }
         }
     }
     Some(Removed {
-        kv: out.kv,
-        next: out.next,
+        entry: outcome.entry,
+        next: outcome.next,
     })
 }
 
@@ -372,69 +384,69 @@ fn remove_with_guide<K: Clone, V, G: RemoveGuide<K>>(
 /// (so any `height == 0` node visited here is guaranteed to be a non-root `LeafNode`).
 unsafe fn remove_node<K: Clone, V, G: RemoveGuide<K>>(
     storage: &mut TreeStorage<K, V>,
-    raw: ErasedPtr,
+    raw: ErasedPointer,
     height: usize,
     guide: &G,
 ) -> Option<RemoveOutcome<K, V>> {
     if height == 0 {
-        let leaf = LeafPtr::<K, V>::from_erased(raw);
+        let leaf = LeafPointer::<K, V>::from_erased(raw);
         // SAFETY: `leaf` is a valid non-root `LeafNode` uniquely owned by `storage`.
         unsafe {
-            let idx = guide.leaf_slot(LeafNode::keys(leaf))?;
-            let kv = LeafNode::remove_at(leaf, idx);
-            storage.len -= 1;
-            let new_len = LeafNode::len(leaf);
+            let index = guide.leaf_slot(LeafNode::keys(leaf))?;
+            let entry = LeafNode::remove_at(leaf, index);
+            storage.length -= 1;
+            let new_length = LeafNode::length(leaf);
 
             #[cfg(feature = "delete_profile")]
             {
                 storage.delete_profile.leaf_rebalance_checks += 1;
             }
 
-            if new_len < leaf_min::<K, V>() {
+            if new_length < leaf_minimum::<K, V>() {
                 Some(RemoveOutcome {
-                    kv,
+                    entry,
                     next: None,
                     underflow: true,
-                    removed_idx: idx,
+                    removed_index: index,
                 })
             } else {
-                let next = if idx < new_len {
-                    Some((leaf, idx))
+                let next = if index < new_length {
+                    Some((leaf, index))
                 } else {
-                    LeafNode::next(leaf).map(|n| (n, 0))
+                    LeafNode::next(leaf).map(|next_leaf| (next_leaf, 0))
                 };
                 Some(RemoveOutcome {
-                    kv,
+                    entry,
                     next,
                     underflow: false,
-                    removed_idx: 0,
+                    removed_index: 0,
                 })
             }
         }
     } else {
-        let branch = BranchPtr::<K, V>::from_erased(raw);
+        let branch = BranchPointer::<K, V>::from_erased(raw);
         // SAFETY: `branch` is a valid `BranchNode` at `height >= 1`.
-        let (child_idx, child_raw) = unsafe {
-            let idx = guide.branch_child(BranchNode::keys(branch));
-            let child = *branch.children_ptr().add(idx);
-            (idx, child)
+        let (child_index, child_raw) = unsafe {
+            let index = guide.branch_child(BranchNode::keys(branch));
+            let child = *branch.children_pointer().add(index);
+            (index, child)
         };
 
         // SAFETY: `child_raw` is a valid node at `height - 1` uniquely owned by `storage`.
-        let mut out = unsafe { remove_node(storage, child_raw, height - 1, guide) }?;
-        if !out.underflow {
-            return Some(out);
+        let mut outcome = unsafe { remove_node(storage, child_raw, height - 1, guide) }?;
+        if !outcome.underflow {
+            return Some(outcome);
         }
 
         // SAFETY: `branch` and its children are exclusively accessible via `storage`.
         let merged = unsafe {
             if height == 1 {
                 let (saved_next, merged) =
-                    rebalance_child_leaf(storage, branch, child_idx, out.removed_idx);
-                out.next = saved_next;
+                    rebalance_child_leaf(storage, branch, child_index, outcome.removed_index);
+                outcome.next = saved_next;
                 merged
             } else {
-                rebalance_child_branch(storage, branch, child_idx)
+                rebalance_child_branch(storage, branch, child_index)
             }
         };
 
@@ -444,57 +456,57 @@ unsafe fn remove_node<K: Clone, V, G: RemoveGuide<K>>(
                 storage.delete_profile.branch_rebalance_checks += 1;
             }
             // SAFETY: `branch` is still valid and exclusively accessible.
-            out.underflow = unsafe { BranchNode::len(branch) < branch_min::<K>() };
+            outcome.underflow = unsafe { BranchNode::length(branch) < branch_minimum::<K>() };
         } else {
-            out.underflow = false;
+            outcome.underflow = false;
         }
-        Some(out)
+        Some(outcome)
     }
 }
 
-/// Rebalances an underflowing `LeafNode` child at `child_idx` of `parent_ptr` by borrowing from
+/// Rebalances an underflowing `LeafNode` child at `child_index` of `parent` by borrowing from
 /// a sibling or merging. Returns `(successor_slot, did_merge)`.
 #[cold]
 unsafe fn rebalance_child_leaf<K: Clone, V>(
     storage: &mut TreeStorage<K, V>,
-    parent_ptr: BranchPtr<K, V>,
-    child_idx: usize,
-    removed_idx: usize,
+    parent: BranchPointer<K, V>,
+    child_index: usize,
+    removed_index: usize,
 ) -> (Option<RawLeafSlot<K, V>>, bool) {
-    // SAFETY: Caller guarantees exclusive access to `parent_ptr` and all its leaf children.
+    // SAFETY: Caller guarantees exclusive access to `parent` and all its leaf children.
     unsafe {
-        let leaf_ptr = BranchNode::child_at(parent_ptr, child_idx).unwrap_leaf();
-        let parent_len = BranchNode::len(parent_ptr);
+        let leaf = BranchNode::child_at(parent, child_index).unwrap_leaf();
+        let parent_length = BranchNode::length(parent);
 
         // 1. Try borrowing from the right sibling leaf.
-        if child_idx < parent_len {
-            let right_leaf = BranchNode::child_at(parent_ptr, child_idx + 1).unwrap_leaf();
-            if LeafNode::len(right_leaf) > leaf_min::<K, V>() {
+        if child_index < parent_length {
+            let right_leaf = BranchNode::child_at(parent, child_index + 1).unwrap_leaf();
+            if LeafNode::length(right_leaf) > leaf_minimum::<K, V>() {
                 #[cfg(feature = "delete_profile")]
                 {
                     storage.delete_profile.leaf_borrow_right += 1;
                 }
-                let new_sep = LeafNode::borrow_from_right(leaf_ptr, right_leaf);
-                BranchNode::replace_key(parent_ptr, child_idx, new_sep);
-                return (Some((leaf_ptr, removed_idx)), false);
+                let new_separator = LeafNode::borrow_from_right(leaf, right_leaf);
+                BranchNode::replace_key(parent, child_index, new_separator);
+                return (Some((leaf, removed_index)), false);
             }
         }
 
         // 2. Try borrowing from the left sibling leaf.
-        if child_idx > 0 {
-            let left_leaf = BranchNode::child_at(parent_ptr, child_idx - 1).unwrap_leaf();
-            if LeafNode::len(left_leaf) > leaf_min::<K, V>() {
+        if child_index > 0 {
+            let left_leaf = BranchNode::child_at(parent, child_index - 1).unwrap_leaf();
+            if LeafNode::length(left_leaf) > leaf_minimum::<K, V>() {
                 #[cfg(feature = "delete_profile")]
                 {
                     storage.delete_profile.leaf_borrow_left += 1;
                 }
-                let new_sep = LeafNode::borrow_from_left(left_leaf, leaf_ptr);
-                BranchNode::replace_key(parent_ptr, child_idx - 1, new_sep);
-                let l_len = LeafNode::len(leaf_ptr);
-                let next = if removed_idx + 1 < l_len {
-                    Some((leaf_ptr, removed_idx + 1))
+                let new_separator = LeafNode::borrow_from_left(left_leaf, leaf);
+                BranchNode::replace_key(parent, child_index - 1, new_separator);
+                let leaf_length = LeafNode::length(leaf);
+                let next = if removed_index + 1 < leaf_length {
+                    Some((leaf, removed_index + 1))
                 } else {
-                    LeafNode::next(leaf_ptr).map(|n| (n, 0))
+                    LeafNode::next(leaf).map(|next_leaf| (next_leaf, 0))
                 };
                 return (next, false);
             }
@@ -505,72 +517,72 @@ unsafe fn rebalance_child_leaf<K: Clone, V>(
         {
             storage.delete_profile.leaf_merges += 1;
         }
-        let saved_next = if child_idx > 0 {
-            let left_leaf = BranchNode::child_at(parent_ptr, child_idx - 1).unwrap_leaf();
-            let old_left_len = LeafNode::len(left_leaf);
-            LeafNode::merge_from_right(left_leaf, leaf_ptr);
-            if storage.last_leaf == Some(leaf_ptr) {
+        let saved_next = if child_index > 0 {
+            let left_leaf = BranchNode::child_at(parent, child_index - 1).unwrap_leaf();
+            let old_left_length = LeafNode::length(left_leaf);
+            LeafNode::merge_from_right(left_leaf, leaf);
+            if storage.last_leaf == Some(leaf) {
                 storage.last_leaf = Some(left_leaf);
             }
-            let (_old_sep, _removed) =
-                BranchNode::remove_key_and_right_child(parent_ptr, child_idx - 1);
-            LeafNode::dealloc(leaf_ptr);
+            let (_old_separator, _removed) =
+                BranchNode::remove_key_and_right_child(parent, child_index - 1);
+            LeafNode::deallocate(leaf);
 
-            let new_idx = old_left_len + removed_idx;
-            if new_idx < LeafNode::len(left_leaf) {
-                Some((left_leaf, new_idx))
+            let new_index = old_left_length + removed_index;
+            if new_index < LeafNode::length(left_leaf) {
+                Some((left_leaf, new_index))
             } else {
-                LeafNode::next(left_leaf).map(|n| (n, 0))
+                LeafNode::next(left_leaf).map(|next_leaf| (next_leaf, 0))
             }
         } else {
-            let right_leaf = BranchNode::child_at(parent_ptr, 1).unwrap_leaf();
-            LeafNode::merge_from_right(leaf_ptr, right_leaf);
+            let right_leaf = BranchNode::child_at(parent, 1).unwrap_leaf();
+            LeafNode::merge_from_right(leaf, right_leaf);
             if storage.last_leaf == Some(right_leaf) {
-                storage.last_leaf = Some(leaf_ptr);
+                storage.last_leaf = Some(leaf);
             }
-            let (_old_sep, _removed) = BranchNode::remove_key_and_right_child(parent_ptr, 0);
-            LeafNode::dealloc(right_leaf);
-            Some((leaf_ptr, removed_idx))
+            let (_old_separator, _removed) = BranchNode::remove_key_and_right_child(parent, 0);
+            LeafNode::deallocate(right_leaf);
+            Some((leaf, removed_index))
         };
         (saved_next, true)
     }
 }
 
-/// Rebalances an underflowing `BranchNode` child at `child_idx` of `parent_ptr` by rotating from
-/// a sibling or merging. Returns `true` if a merge removed a key/child from `parent_ptr`.
+/// Rebalances an underflowing `BranchNode` child at `child_index` of `parent` by rotating from
+/// a sibling or merging. Returns `true` if a merge removed a key/child from `parent`.
 #[cold]
 unsafe fn rebalance_child_branch<K, V>(
     _storage: &mut TreeStorage<K, V>,
-    parent_ptr: BranchPtr<K, V>,
-    child_idx: usize,
+    parent: BranchPointer<K, V>,
+    child_index: usize,
 ) -> bool {
-    // SAFETY: Caller guarantees exclusive access to `parent_ptr` and all its branch children.
+    // SAFETY: Caller guarantees exclusive access to `parent` and all its branch children.
     unsafe {
-        let branch_ptr = BranchNode::child_at(parent_ptr, child_idx).unwrap_branch();
-        let parent_len = BranchNode::len(parent_ptr);
+        let branch = BranchNode::child_at(parent, child_index).unwrap_branch();
+        let parent_length = BranchNode::length(parent);
 
         // 1. Try rotating from the right sibling branch.
-        if child_idx < parent_len {
-            let right_branch = BranchNode::child_at(parent_ptr, child_idx + 1).unwrap_branch();
-            if BranchNode::len(right_branch) > branch_min::<K>() {
+        if child_index < parent_length {
+            let right_branch = BranchNode::child_at(parent, child_index + 1).unwrap_branch();
+            if BranchNode::length(right_branch) > branch_minimum::<K>() {
                 #[cfg(feature = "delete_profile")]
                 {
                     _storage.delete_profile.branch_rotate_right += 1;
                 }
-                BranchNode::rotate_from_right(parent_ptr, child_idx);
+                BranchNode::rotate_from_right(parent, child_index);
                 return false;
             }
         }
 
         // 2. Try rotating from the left sibling branch.
-        if child_idx > 0 {
-            let left_branch = BranchNode::child_at(parent_ptr, child_idx - 1).unwrap_branch();
-            if BranchNode::len(left_branch) > branch_min::<K>() {
+        if child_index > 0 {
+            let left_branch = BranchNode::child_at(parent, child_index - 1).unwrap_branch();
+            if BranchNode::length(left_branch) > branch_minimum::<K>() {
                 #[cfg(feature = "delete_profile")]
                 {
                     _storage.delete_profile.branch_rotate_left += 1;
                 }
-                BranchNode::rotate_from_left(parent_ptr, child_idx - 1);
+                BranchNode::rotate_from_left(parent, child_index - 1);
                 return false;
             }
         }
@@ -580,17 +592,17 @@ unsafe fn rebalance_child_branch<K, V>(
         {
             _storage.delete_profile.branch_merges += 1;
         }
-        if child_idx > 0 {
-            let left_branch = BranchNode::child_at(parent_ptr, child_idx - 1).unwrap_branch();
-            let (sep, _removed) =
-                BranchNode::remove_key_and_right_child(parent_ptr, child_idx - 1);
-            BranchNode::merge_from_right(left_branch, branch_ptr, sep);
-            BranchNode::dealloc(branch_ptr);
+        if child_index > 0 {
+            let left_branch = BranchNode::child_at(parent, child_index - 1).unwrap_branch();
+            let (separator, _removed) =
+                BranchNode::remove_key_and_right_child(parent, child_index - 1);
+            BranchNode::merge_from_right(left_branch, branch, separator);
+            BranchNode::deallocate(branch);
         } else {
-            let right_branch = BranchNode::child_at(parent_ptr, 1).unwrap_branch();
-            let (sep, _removed) = BranchNode::remove_key_and_right_child(parent_ptr, 0);
-            BranchNode::merge_from_right(branch_ptr, right_branch, sep);
-            BranchNode::dealloc(right_branch);
+            let right_branch = BranchNode::child_at(parent, 1).unwrap_branch();
+            let (separator, _removed) = BranchNode::remove_key_and_right_child(parent, 0);
+            BranchNode::merge_from_right(branch, right_branch, separator);
+            BranchNode::deallocate(right_branch);
         }
         true
     }

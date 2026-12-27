@@ -3,7 +3,7 @@
 use core::fmt;
 
 use crate::map::BPlusTreeMap;
-use crate::node::{LeafMut, RemoveMode, TreeStorage};
+use crate::node::{MutableLeaf, RemoveMode, TreeStorage};
 use crate::search::search_leaf_in;
 
 /// A view into a single entry in a map, which may either be vacant or occupied.
@@ -16,7 +16,7 @@ pub enum Entry<'a, K: 'a, V: 'a> {
 
 enum VacantTarget<'a, K, V> {
     Empty(&'a mut TreeStorage<K, V>),
-    Leaf(LeafMut<'a, K, V>, usize),
+    Leaf(MutableLeaf<'a, K, V>, usize),
 }
 
 /// A view into a vacant entry in a [`BPlusTreeMap`].
@@ -27,29 +27,33 @@ pub struct VacantEntry<'a, K, V> {
 
 /// A view into an occupied entry in a [`BPlusTreeMap`].
 pub struct OccupiedEntry<'a, K, V> {
-    leaf: LeafMut<'a, K, V>,
-    idx: usize,
+    leaf: MutableLeaf<'a, K, V>,
+    index: usize,
     mode: RemoveMode<K>,
 }
 
 impl<K: fmt::Debug + Ord, V: fmt::Debug> fmt::Debug for Entry<'_, K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Entry::Vacant(v) => f.debug_tuple("Entry").field(v).finish(),
-            Entry::Occupied(o) => f.debug_tuple("Entry").field(o).finish(),
+            Entry::Vacant(vacant) => formatter.debug_tuple("Entry").field(vacant).finish(),
+            Entry::Occupied(occupied) => formatter.debug_tuple("Entry").field(occupied).finish(),
         }
     }
 }
 
 impl<K: fmt::Debug + Ord, V> fmt::Debug for VacantEntry<'_, K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("VacantEntry").field(self.key()).finish()
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("VacantEntry")
+            .field(self.key())
+            .finish()
     }
 }
 
 impl<K: fmt::Debug + Ord, V: fmt::Debug> fmt::Debug for OccupiedEntry<'_, K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OccupiedEntry")
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OccupiedEntry")
             .field("key", self.key())
             .field("value", self.get())
             .finish()
@@ -115,12 +119,12 @@ impl<'a, K, V> Entry<'a, K, V> {
     /// into the map.
     #[inline]
     #[must_use]
-    pub fn and_modify<F>(mut self, f: F) -> Self
+    pub fn and_modify<F>(mut self, modify: F) -> Self
     where
         F: FnOnce(&mut V),
     {
         if let Entry::Occupied(ref mut entry) = self {
-            f(entry.get_mut());
+            modify(entry.get_mut());
         }
         self
     }
@@ -186,14 +190,14 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
     where
         K: Ord + Clone,
     {
-        let (leaf, idx) = match self.target {
+        let (leaf, index) = match self.target {
             VacantTarget::Empty(storage) => storage.insert_first_entry(self.key, value),
-            VacantTarget::Leaf(leaf, idx) => leaf.insert_vacant(idx, self.key, value),
+            VacantTarget::Leaf(leaf, index) => leaf.insert_vacant(index, self.key, value),
         };
         OccupiedEntry {
             leaf,
-            idx,
-            mode: RemoveMode::ByCmp(K::cmp),
+            index,
+            mode: RemoveMode::ByComparator(K::cmp),
         }
     }
 }
@@ -203,7 +207,7 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
     #[inline]
     #[must_use]
     pub fn key(&self) -> &K {
-        self.leaf.key_at(self.idx)
+        self.leaf.key_at(self.index)
     }
 
     /// Take the ownership of the key and value from the map.
@@ -212,21 +216,21 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
     where
         K: Clone,
     {
-        self.leaf.remove_entry(self.idx, self.mode)
+        self.leaf.remove_entry(self.index, self.mode)
     }
 
     /// Gets a reference to the value in the entry.
     #[inline]
     #[must_use]
     pub fn get(&self) -> &V {
-        self.leaf.val_at(self.idx)
+        self.leaf.value_at(self.index)
     }
 
     /// Gets a mutable reference to the value in the entry.
     #[inline]
     #[must_use]
     pub fn get_mut(&mut self) -> &mut V {
-        self.leaf.val_mut_at(self.idx)
+        self.leaf.mutable_value_at(self.index)
     }
 
     /// Converts the `OccupiedEntry` into a mutable reference to the value in the entry
@@ -234,13 +238,13 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
     #[inline]
     #[must_use]
     pub fn into_mut(self) -> &'a mut V {
-        self.leaf.into_val_mut(self.idx)
+        self.leaf.into_mutable_value(self.index)
     }
 
     /// Sets the value of the entry, and returns the entry's old value.
     #[inline]
     pub fn insert(&mut self, value: V) -> V {
-        self.leaf.replace_val(self.idx, value)
+        self.leaf.replace_value(self.index, value)
     }
 
     /// Takes the value out of the entry, and returns it.
@@ -265,19 +269,19 @@ impl<K, V> BPlusTreeMap<K, V> {
                 target: VacantTarget::Empty(&mut self.storage),
             });
         }
-        let (leaf, res) = self
+        let (leaf, position) = self
             .storage
-            .leaf_mut_with(|s| search_leaf_in(s, &key))
+            .mutable_leaf_with(|storage| search_leaf_in(storage, &key))
             .expect("non-empty tree must have a leaf");
-        match res {
-            Ok(idx) => Entry::Occupied(OccupiedEntry {
+        match position {
+            Ok(index) => Entry::Occupied(OccupiedEntry {
                 leaf,
-                idx,
-                mode: RemoveMode::ByCmp(K::cmp),
+                index,
+                mode: RemoveMode::ByComparator(K::cmp),
             }),
-            Err(idx) => Entry::Vacant(VacantEntry {
+            Err(index) => Entry::Vacant(VacantEntry {
                 key,
-                target: VacantTarget::Leaf(leaf, idx),
+                target: VacantTarget::Leaf(leaf, index),
             }),
         }
     }
@@ -286,10 +290,10 @@ impl<K, V> BPlusTreeMap<K, V> {
     /// The key of this entry is the minimum key in the map.
     #[must_use]
     pub fn first_entry(&mut self) -> Option<OccupiedEntry<'_, K, V>> {
-        let leaf = self.storage.first_leaf_mut()?;
+        let leaf = self.storage.first_mutable_leaf()?;
         Some(OccupiedEntry {
             leaf,
-            idx: 0,
+            index: 0,
             mode: RemoveMode::First,
         })
     }
@@ -298,11 +302,11 @@ impl<K, V> BPlusTreeMap<K, V> {
     /// The key of this entry is the maximum key in the map.
     #[must_use]
     pub fn last_entry(&mut self) -> Option<OccupiedEntry<'_, K, V>> {
-        let leaf = self.storage.last_leaf_mut()?;
-        let idx = leaf.len() - 1;
+        let leaf = self.storage.last_mutable_leaf()?;
+        let index = leaf.length() - 1;
         Some(OccupiedEntry {
             leaf,
-            idx,
+            index,
             mode: RemoveMode::Last,
         })
     }
