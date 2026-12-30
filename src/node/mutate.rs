@@ -251,55 +251,55 @@ unsafe fn insert_split_into_branch<K, V>(
 // ---------------------------------------------------------------------------
 
 /// Strategy selecting which child/slot to descend toward during recursive removal.
-trait RemoveGuide<K> {
-    fn branch_child(&self, keys: &[K]) -> usize;
-    fn leaf_slot(&self, keys: &[K]) -> Option<usize>;
+trait RemoveGuide<K, V> {
+    unsafe fn branch_child(&self, branch: BranchPointer<K, V>) -> usize;
+    unsafe fn leaf_slot(&self, leaf: LeafPointer<K, V>) -> Option<usize>;
 }
 
 struct ByComparator<F>(F);
 
-impl<K, F: Fn(&K) -> Ordering> RemoveGuide<K> for ByComparator<F> {
+impl<K, V, F: Fn(&K) -> Ordering> RemoveGuide<K, V> for ByComparator<F> {
     #[inline]
-    fn branch_child(&self, keys: &[K]) -> usize {
-        keys.partition_point(|key| (self.0)(key) != Ordering::Greater)
+    unsafe fn branch_child(&self, branch: BranchPointer<K, V>) -> usize {
+        // SAFETY: Caller guarantees `branch` is valid for shared reads.
+        unsafe { BranchNode::child_index_by(branch, &self.0) }
     }
 
     #[inline]
-    fn leaf_slot(&self, keys: &[K]) -> Option<usize> {
-        let index = keys.partition_point(|key| (self.0)(key) == Ordering::Less);
-        if index < keys.len() && (self.0)(&keys[index]) == Ordering::Equal {
-            Some(index)
-        } else {
-            None
-        }
+    unsafe fn leaf_slot(&self, leaf: LeafPointer<K, V>) -> Option<usize> {
+        // SAFETY: Caller guarantees `leaf` is valid for shared reads.
+        unsafe { LeafNode::search_by(leaf, &self.0).ok() }
     }
 }
 
 struct FirstEntry;
 
-impl<K> RemoveGuide<K> for FirstEntry {
+impl<K, V> RemoveGuide<K, V> for FirstEntry {
     #[inline]
-    fn branch_child(&self, _keys: &[K]) -> usize {
+    unsafe fn branch_child(&self, _branch: BranchPointer<K, V>) -> usize {
         0
     }
 
     #[inline]
-    fn leaf_slot(&self, keys: &[K]) -> Option<usize> {
-        (!keys.is_empty()).then_some(0)
+    unsafe fn leaf_slot(&self, leaf: LeafPointer<K, V>) -> Option<usize> {
+        // SAFETY: Caller guarantees `leaf` is valid for shared reads.
+        unsafe { (LeafNode::length(leaf) > 0).then_some(0) }
     }
 }
 
 struct LastEntry;
 
-impl<K> RemoveGuide<K> for LastEntry {
+impl<K, V> RemoveGuide<K, V> for LastEntry {
     #[inline]
-    fn branch_child(&self, keys: &[K]) -> usize {
-        keys.len()
+    unsafe fn branch_child(&self, branch: BranchPointer<K, V>) -> usize {
+        // SAFETY: Caller guarantees `branch` is valid for shared reads.
+        unsafe { BranchNode::length(branch) }
     }
 
     #[inline]
-    fn leaf_slot(&self, keys: &[K]) -> Option<usize> {
-        keys.len().checked_sub(1)
+    unsafe fn leaf_slot(&self, leaf: LeafPointer<K, V>) -> Option<usize> {
+        // SAFETY: Caller guarantees `leaf` is valid for shared reads.
+        unsafe { LeafNode::length(leaf).checked_sub(1) }
     }
 }
 
@@ -321,7 +321,7 @@ struct RemoveOutcome<K, V> {
 }
 
 /// Shared recursive removal entry point for key lookup, `pop_first`, `pop_last`, and `ExtractIf`.
-fn remove_with_guide<K: Clone, V, G: RemoveGuide<K>>(
+fn remove_with_guide<K: Clone, V, G: RemoveGuide<K, V>>(
     storage: &mut TreeStorage<K, V>,
     guide: &G,
 ) -> Option<Removed<K, V>> {
@@ -332,7 +332,7 @@ fn remove_with_guide<K: Clone, V, G: RemoveGuide<K>>(
         let leaf = root.unwrap_leaf();
         // SAFETY: `leaf` is the valid root `LeafNode` uniquely owned by `storage`.
         unsafe {
-            let index = guide.leaf_slot(LeafNode::keys(leaf))?;
+            let index = guide.leaf_slot(leaf)?;
             let entry = LeafNode::remove_at(leaf, index);
             storage.length -= 1;
             let new_length = LeafNode::length(leaf);
@@ -381,7 +381,7 @@ fn remove_with_guide<K: Clone, V, G: RemoveGuide<K>>(
 /// # Safety
 /// `raw` must be a valid node at `height` uniquely owned by `storage`, and `storage.height >= 1`
 /// (so any `height == 0` node visited here is guaranteed to be a non-root `LeafNode`).
-unsafe fn remove_node<K: Clone, V, G: RemoveGuide<K>>(
+unsafe fn remove_node<K: Clone, V, G: RemoveGuide<K, V>>(
     storage: &mut TreeStorage<K, V>,
     raw: ErasedPointer,
     height: usize,
@@ -391,7 +391,7 @@ unsafe fn remove_node<K: Clone, V, G: RemoveGuide<K>>(
         let leaf = LeafPointer::<K, V>::from_erased(raw);
         // SAFETY: `leaf` is a valid non-root `LeafNode` uniquely owned by `storage`.
         unsafe {
-            let index = guide.leaf_slot(LeafNode::keys(leaf))?;
+            let index = guide.leaf_slot(leaf)?;
             let entry = LeafNode::remove_at(leaf, index);
             storage.length -= 1;
             let new_length = LeafNode::length(leaf);
@@ -426,7 +426,7 @@ unsafe fn remove_node<K: Clone, V, G: RemoveGuide<K>>(
         let branch = BranchPointer::<K, V>::from_erased(raw);
         // SAFETY: `branch` is a valid `BranchNode` at `height >= 1`.
         let (child_index, child_raw) = unsafe {
-            let index = guide.branch_child(BranchNode::keys(branch));
+            let index = guide.branch_child(branch);
             let child = *branch.children_pointer().add(index);
             (index, child)
         };

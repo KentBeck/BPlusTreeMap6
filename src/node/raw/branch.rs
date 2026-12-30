@@ -99,10 +99,22 @@ impl BranchNode {
         }
     }
 
-    /// Returns the child index in `branch` whose subtree may contain `target`.
+    /// Returns the child index in `branch` whose subtree may contain the target key,
+    /// using a custom comparator (`key.cmp(target)`).
     ///
     /// Recall the fence invariant: `children[index]` holds keys `< keys[index]`, while
     /// `children[index + 1]` holds keys `>= keys[index]`.
+    #[inline]
+    pub(crate) unsafe fn child_index_by<K, V>(
+        branch: BranchPointer<K, V>,
+        mut compare: impl FnMut(&K) -> Ordering,
+    ) -> usize {
+        // SAFETY: Caller guarantees `branch` is valid for shared reads.
+        let keys = unsafe { Self::keys(branch) };
+        keys.partition_point(|key| compare(key) != Ordering::Greater)
+    }
+
+    /// Returns the child index in `branch` whose subtree may contain `target`.
     #[inline]
     pub(crate) unsafe fn child_index_for<K, Q, V>(branch: BranchPointer<K, V>, target: &Q) -> usize
     where
@@ -110,8 +122,7 @@ impl BranchNode {
         Q: Ord + ?Sized,
     {
         // SAFETY: Caller guarantees `branch` is valid for shared reads.
-        let keys = unsafe { Self::keys(branch) };
-        keys.partition_point(|key| key.borrow().cmp(target) != Ordering::Greater)
+        unsafe { Self::child_index_by(branch, |key| key.borrow().cmp(target)) }
     }
 
     #[inline]

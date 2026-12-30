@@ -112,6 +112,22 @@ impl LeafNode {
         }
     }
 
+    /// Searches `leaf`'s sorted keys using a custom comparator (`key.cmp(target)`).
+    #[inline]
+    pub(crate) unsafe fn search_by<K, V>(
+        leaf: LeafPointer<K, V>,
+        mut compare: impl FnMut(&K) -> Ordering,
+    ) -> Result<usize, usize> {
+        // SAFETY: Caller guarantees `leaf` is valid for shared reads.
+        let keys = unsafe { Self::keys(leaf) };
+        let index = keys.partition_point(|key| compare(key) == Ordering::Less);
+        if index < keys.len() && compare(&keys[index]) == Ordering::Equal {
+            Ok(index)
+        } else {
+            Err(index)
+        }
+    }
+
     /// Searches `leaf`'s sorted keys for `target` using `Ord::cmp`.
     #[inline]
     pub(crate) unsafe fn search<K, Q, V>(leaf: LeafPointer<K, V>, target: &Q) -> Result<usize, usize>
@@ -120,13 +136,7 @@ impl LeafNode {
         Q: Ord + ?Sized,
     {
         // SAFETY: Caller guarantees `leaf` is valid for shared reads.
-        let keys = unsafe { Self::keys(leaf) };
-        let index = keys.partition_point(|key| key.borrow().cmp(target) == Ordering::Less);
-        if index < keys.len() && keys[index].borrow().cmp(target) == Ordering::Equal {
-            Ok(index)
-        } else {
-            Err(index)
-        }
+        unsafe { Self::search_by(leaf, |key| key.borrow().cmp(target)) }
     }
 
     #[inline]
