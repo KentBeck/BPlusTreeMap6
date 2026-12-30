@@ -174,8 +174,7 @@ unsafe fn insert_node<K: Ord + Clone, V>(
         // SAFETY: `branch` is a valid `BranchNode` at `height >= 1`.
         let (child_index, child_raw) = unsafe {
             let index = BranchNode::child_index_for(branch, &key);
-            let child = *branch.children_pointer().add(index);
-            (index, child)
+            (index, BranchNode::erased_child_at(branch, index))
         };
 
         // SAFETY: `child_raw` is a valid node at `height - 1` uniquely owned by `storage`.
@@ -427,8 +426,7 @@ unsafe fn remove_node<K: Clone, V, G: RemoveGuide<K, V>>(
         // SAFETY: `branch` is a valid `BranchNode` at `height >= 1`.
         let (child_index, child_raw) = unsafe {
             let index = guide.branch_child(branch);
-            let child = *branch.children_pointer().add(index);
-            (index, child)
+            (index, BranchNode::erased_child_at(branch, index))
         };
 
         // SAFETY: `child_raw` is a valid node at `height - 1` uniquely owned by `storage`.

@@ -6,7 +6,6 @@
 use core::borrow::Borrow;
 use core::cell::Cell;
 use core::cmp::Ordering;
-use core::ptr;
 
 use super::TreeStorage;
 use super::handles::MAXIMUM_PATH_DEPTH;
@@ -70,154 +69,6 @@ unsafe fn count_leaf_chain<K, V>(first: Option<LeafPointer<K, V>>) -> usize {
     total
 }
 
-/// Returns a reference to the key that will become `right[0]` after `rebalance_leaf_pair`.
-///
-/// Allows cloning the post-rebalance separator *before* mutating either leaf (panic safety).
-///
-/// # Safety
-/// `left` and `right` must be valid leaves with `left.length + right.length > leaf_capacity`.
-#[inline]
-unsafe fn leaf_rebalance_separator_key<'a, K, V>(
-    left: LeafPointer<K, V>,
-    right: LeafPointer<K, V>,
-) -> &'a K {
-    // SAFETY: Caller guarantees valid leaves with `left_length + right_length > leaf_capacity >= 4`.
-    unsafe {
-        let left_length = LeafNode::length(left);
-        let right_length = LeafNode::length(right);
-        let target_left = (left_length + right_length) / 2;
-        if left_length < target_left {
-            LeafNode::key_at(right, target_left - left_length)
-        } else if left_length > target_left {
-            LeafNode::key_at(left, target_left)
-        } else {
-            LeafNode::key_at(right, 0)
-        }
-    }
-}
-
-/// Evenly rebalances two adjacent leaves whose combined length exceeds `leaf_capacity`,
-/// ensuring both leaves end with `>= leaf_minimum` and `<= leaf_capacity` entries.
-///
-/// # Safety
-/// `left` and `right` must be distinct, exclusively accessible leaves with
-/// `left.length + right.length > leaf_capacity`.
-unsafe fn rebalance_leaf_pair<K, V>(left: LeafPointer<K, V>, right: LeafPointer<K, V>) {
-    debug_assert_ne!(left, right);
-    // SAFETY: Caller guarantees exclusive access to both distinct leaves.
-    unsafe {
-        let left_length = LeafNode::length(left);
-        let right_length = LeafNode::length(right);
-        let total = left_length + right_length;
-        debug_assert!(total > leaf_capacity::<K, V>());
-        let target_left = total / 2;
-        let target_right = total - target_left;
-
-        if left_length < target_left {
-            let move_count = target_left - left_length;
-            LeafNode::copy_entries_nonoverlapping(right, 0, left, left_length, move_count);
-            LeafNode::shift_entries(right, move_count, 0, target_right);
-        } else if left_length > target_left {
-            let move_count = left_length - target_left;
-            LeafNode::shift_entries(right, 0, move_count, right_length);
-            LeafNode::copy_entries_nonoverlapping(left, target_left, right, 0, move_count);
-        }
-
-        (*left.header_pointer()).length = target_left as u16;
-        (*right.header_pointer()).length = target_right as u16;
-    }
-}
-
-/// Evenly rebalances two same-height `BranchNode`s through `separator` when
-/// `left_length + 1 + right_length > branch_capacity`.
-/// Returns the new separator key between `left` and `right`. Zero clones, infallible.
-///
-/// # Safety
-/// `left` and `right` must be distinct, exclusively accessible branches of the same height
-/// with `left_length + 1 + right_length > branch_capacity`.
-unsafe fn rebalance_branch_pair<K, V>(
-    left: BranchPointer<K, V>,
-    separator: K,
-    right: BranchPointer<K, V>,
-) -> K {
-    debug_assert_ne!(left, right);
-    // SAFETY: Distinct, exclusively accessible branches.
-    unsafe {
-        let left_length = BranchNode::length(left);
-        let right_length = BranchNode::length(right);
-        let total_keys = left_length + 1 + right_length;
-        debug_assert!(total_keys > branch_capacity::<K>());
-
-        let target_left = (total_keys - 1) / 2;
-        let target_right = total_keys - 1 - target_left;
-
-        let left_keys = left.keys_pointer();
-        let left_children = left.children_pointer();
-        let right_keys = right.keys_pointer();
-        let right_children = right.children_pointer();
-
-        let new_separator: K;
-
-        if left_length < target_left {
-            // Pull `move_count` keys from `right` through `separator` into `left`.
-            let move_count = target_left - left_length;
-            left_keys.add(left_length).write(separator);
-            if move_count > 1 {
-                ptr::copy_nonoverlapping(right_keys, left_keys.add(left_length + 1), move_count - 1);
-            }
-            ptr::copy_nonoverlapping(
-                right_children,
-                left_children.add(left_length + 1),
-                move_count,
-            );
-
-            new_separator = right_keys.add(move_count - 1).read();
-
-            if target_right > 0 {
-                ptr::copy(right_keys.add(move_count), right_keys, target_right);
-            }
-            ptr::copy(
-                right_children.add(move_count),
-                right_children,
-                target_right + 1,
-            );
-
-            (*left.header_pointer()).length = target_left as u16;
-            (*right.header_pointer()).length = target_right as u16;
-        } else if left_length > target_left {
-            // Push `move_count` keys from `left` through `separator` into `right`.
-            let move_count = left_length - target_left;
-            if right_length > 0 {
-                ptr::copy(right_keys, right_keys.add(move_count), right_length);
-            }
-            ptr::copy(
-                right_children,
-                right_children.add(move_count),
-                right_length + 1,
-            );
-
-            right_keys.add(move_count - 1).write(separator);
-            if move_count > 1 {
-                ptr::copy_nonoverlapping(
-                    left_keys.add(target_left + 1),
-                    right_keys,
-                    move_count - 1,
-                );
-            }
-            ptr::copy_nonoverlapping(left_children.add(target_left + 1), right_children, move_count);
-
-            new_separator = left_keys.add(target_left).read();
-
-            (*left.header_pointer()).length = target_left as u16;
-            (*right.header_pointer()).length = target_right as u16;
-        } else {
-            new_separator = separator;
-        }
-
-        new_separator
-    }
-}
-
 /// Outcome of joining two same-height subtrees (mirrors `InsertRes` in `Bulk.lean`).
 enum JoinResult<K, V> {
     /// Merged into a single node of the same height.
@@ -256,7 +107,7 @@ unsafe fn join_same_height<K, V>(
                 } else {
                     if left_length < leaf_minimum::<K, V>() || right_length < leaf_minimum::<K, V>()
                     {
-                        rebalance_leaf_pair(left, right);
+                        LeafNode::rebalance_pair(left, right);
                     }
                     JoinResult::Split(
                         NodePointer::Leaf(left),
@@ -279,7 +130,7 @@ unsafe fn join_same_height<K, V>(
                 } else if left_length < branch_minimum::<K>()
                     || right_length < branch_minimum::<K>()
                 {
-                    let new_separator = rebalance_branch_pair(left, separator, right);
+                    let new_separator = BranchNode::rebalance_pair(left, separator, right);
                     JoinResult::Split(
                         NodePointer::Branch(left),
                         new_separator,
@@ -313,7 +164,7 @@ unsafe fn branch_insert_split<K, V>(
 ) -> JoinResult<K, V> {
     // SAFETY: Caller guarantees exclusive ownership of `branch`, `left_child`, and `right_child`.
     unsafe {
-        branch.children_pointer().add(index).write(left_child.to_erased());
+        BranchNode::set_child(branch, index, left_child);
         if !BranchNode::is_full(branch) {
             BranchNode::insert_at(branch, index, child_separator, right_child);
             JoinResult::Same(NodePointer::Branch(branch))
@@ -359,10 +210,7 @@ unsafe fn join_right<K, V>(
         JoinResult::Same(merged) => {
             // SAFETY: `branch` and `merged` are uniquely owned.
             unsafe {
-                branch
-                    .children_pointer()
-                    .add(last_index)
-                    .write(merged.to_erased());
+                BranchNode::set_child(branch, last_index, merged);
             }
             JoinResult::Same(NodePointer::Branch(branch))
         }
@@ -400,7 +248,7 @@ unsafe fn join_left<K, V>(
         JoinResult::Same(merged) => {
             // SAFETY: `branch` and `merged` are uniquely owned.
             unsafe {
-                branch.children_pointer().write(merged.to_erased());
+                BranchNode::set_child(branch, 0, merged);
             }
             JoinResult::Same(NodePointer::Branch(branch))
         }
@@ -449,7 +297,7 @@ fn join_trees_with_separator<K: Clone, V>(
                 None
             } else if left_length < leaf_minimum::<K, V>() || right_length < leaf_minimum::<K, V>()
             {
-                Some(leaf_rebalance_separator_key(left_last, right_first).clone())
+                Some(LeafNode::rebalance_separator_key(left_last, right_first).clone())
             } else {
                 Some(owned_separator.unwrap_or_else(|| LeafNode::key_at(right_first, 0).clone()))
             }
@@ -476,8 +324,7 @@ fn join_trees_with_separator<K: Clone, V>(
     // Splice the doubly-linked leaf chain: `left_last <-> right_first`.
     // SAFETY: `left_last` and `right_first` are distinct leaves from disjoint trees.
     unsafe {
-        (*left_last.header_pointer()).next = Some(right_first);
-        (*right_first.header_pointer()).previous = Some(left_last);
+        LeafNode::link(left_last, right_first);
     }
 
     let (maximum_height, result) = match left_height.cmp(&right_height) {
@@ -631,49 +478,9 @@ unsafe fn wrap_piece<K, V>(root: NodePointer<K, V>, height: usize) -> TreeStorag
     unsafe {
         let first = leftmost_leaf(root);
         let last = rightmost_leaf(root);
-        (*first.header_pointer()).previous = None;
-        (*last.header_pointer()).next = None;
+        LeafNode::detach_previous(first);
+        LeafNode::detach_next(last);
         TreeStorage::from_parts(Some(root), Some(first), Some(last), 0, height)
-    }
-}
-
-/// Builds a `TreeStorage` piece from a slice of `BranchNode` slots:
-/// `children[start_child..=end_child]` and `keys[start_child..end_child]` (at `height >= 1`).
-///
-/// # Safety
-/// Caller moves ownership of `keys[start_child..end_child]` and `children[start_child..=end_child]`
-/// out of `source` and will not drop them again in `source`.
-unsafe fn build_branch_piece<K, V>(
-    source: BranchPointer<K, V>,
-    height: usize,
-    start_child: usize,
-    end_child: usize,
-) -> TreeStorage<K, V> {
-    debug_assert!(start_child <= end_child);
-    if start_child == end_child {
-        // Single child: unwrap to height - 1.
-        // SAFETY: `start_child <= source.length`.
-        let child = unsafe { BranchNode::child_at(source, start_child) };
-        // SAFETY: `child` is uniquely owned now.
-        return unsafe { wrap_piece(child, height - 1) };
-    }
-
-    let key_count = end_child - start_child;
-    let destination = BranchNode::allocate::<K, V>(height as u16);
-    // SAFETY: Moving `key_count` keys and `key_count + 1` children from `source` to `destination`.
-    unsafe {
-        ptr::copy_nonoverlapping(
-            source.keys_pointer().add(start_child),
-            destination.keys_pointer(),
-            key_count,
-        );
-        ptr::copy_nonoverlapping(
-            source.children_pointer().add(start_child),
-            destination.children_pointer(),
-            key_count + 1,
-        );
-        (*destination.header_pointer()).length = key_count as u16;
-        wrap_piece(NodePointer::Branch(destination), height)
     }
 }
 
@@ -721,17 +528,7 @@ where
                         TreeStorage::new(),
                     )
                 } else {
-                    let right_leaf = LeafNode::allocate::<K, V>();
-                    let right_length = leaf_length - split_index;
-                    LeafNode::copy_entries_nonoverlapping(
-                        split_leaf,
-                        split_index,
-                        right_leaf,
-                        0,
-                        right_length,
-                    );
-                    (*split_leaf.header_pointer()).length = split_index as u16;
-                    (*right_leaf.header_pointer()).length = right_length as u16;
+                    let right_leaf = LeafNode::split_at(split_leaf, split_index);
                     (
                         wrap_piece(NodePointer::Leaf(split_leaf), 0),
                         wrap_piece(NodePointer::Leaf(right_leaf), 0),
@@ -785,29 +582,22 @@ where
             // Disarm guard and immediately transfer all pieces + owned separators out of `branch`.
             guard.branch = None;
             // SAFETY: `branch` is uniquely owned and `child_index` was consumed by recursion.
-            let (left_piece, left_separator, right_separator, right_piece) = unsafe {
-                let branch_length = BranchNode::length(branch);
-                let left_piece = if child_index > 0 {
-                    build_branch_piece(branch, height, 0, child_index - 1)
-                } else {
-                    TreeStorage::new()
-                };
-                let right_piece = if child_index < branch_length {
-                    build_branch_piece(branch, height, child_index + 1, branch_length)
-                } else {
-                    TreeStorage::new()
-                };
-                let left_separator = (child_index > 0)
-                    .then(|| branch.keys_pointer().add(child_index - 1).read());
-                let right_separator = (child_index < branch_length)
-                    .then(|| branch.keys_pointer().add(child_index).read());
-                (*branch.header_pointer()).length = 0;
-                BranchNode::deallocate(branch);
-                (left_piece, left_separator, right_separator, right_piece)
+            let dissolved = unsafe { BranchNode::dissolve_around_child(branch, height, child_index) };
+            let left_piece = match dissolved.left_subtree {
+                // SAFETY: `root` is a uniquely owned subtree detached from `branch`.
+                Some((root, piece_height)) => unsafe { wrap_piece(root, piece_height) },
+                None => TreeStorage::new(),
+            };
+            let right_piece = match dissolved.right_subtree {
+                // SAFETY: `root` is a uniquely owned subtree detached from `branch`.
+                Some((root, piece_height)) => unsafe { wrap_piece(root, piece_height) },
+                None => TreeStorage::new(),
             };
 
-            let left_result = join_trees_with_separator(left_piece, left_separator, left_tree);
-            let right_result = join_trees_with_separator(right_tree, right_separator, right_piece);
+            let left_result =
+                join_trees_with_separator(left_piece, dissolved.left_separator, left_tree);
+            let right_result =
+                join_trees_with_separator(right_tree, dissolved.right_separator, right_piece);
             (left_result, right_result)
         }
     }
@@ -849,11 +639,8 @@ impl<K, V> BulkBuilder<K, V> {
 
         // SAFETY: `last_leaf` is a valid non-empty leaf in `self.storage`.
         unsafe {
-            let length = LeafNode::length(last_leaf);
-            if length < leaf_capacity::<K, V>() {
-                last_leaf.keys_pointer().add(length).write(key);
-                last_leaf.values_pointer().add(length).write(value);
-                (*last_leaf.header_pointer()).length = (length + 1) as u16;
+            if !LeafNode::is_full(last_leaf) {
+                LeafNode::push_back(last_leaf, key, value);
                 self.storage.length += 1;
                 return;
             }
@@ -862,12 +649,8 @@ impl<K, V> BulkBuilder<K, V> {
             // Clone separator FIRST for panic safety.
             let separator = key.clone();
             let new_leaf = LeafNode::allocate::<K, V>();
-            new_leaf.keys_pointer().write(key);
-            new_leaf.values_pointer().write(value);
-            (*new_leaf.header_pointer()).length = 1;
-
-            (*last_leaf.header_pointer()).next = Some(new_leaf);
-            (*new_leaf.header_pointer()).previous = Some(last_leaf);
+            LeafNode::push_back(new_leaf, key, value);
+            LeafNode::link(last_leaf, new_leaf);
             self.storage.last_leaf = Some(new_leaf);
             self.storage.length += 1;
 
@@ -937,19 +720,14 @@ impl<K, V> BulkBuilder<K, V> {
                 Some(branch) => {
                     // SAFETY: `branch` is the rightmost `BranchNode` at `level`.
                     unsafe {
-                        let length = BranchNode::length(branch);
-                        if length < branch_capacity::<K>() {
-                            branch.keys_pointer().add(length).write(separator);
-                            branch
-                                .children_pointer()
-                                .add(length + 1)
-                                .write(right_node.to_erased());
-                            (*branch.header_pointer()).length = (length + 1) as u16;
+                        if !BranchNode::is_full(branch) {
+                            BranchNode::push_back(branch, separator, right_node);
                             return;
                         }
 
                         // `branch` is full: split evenly with `BranchNode::split_and_insert`
                         // so every `BranchNode` keeps `>= branch_minimum` keys at every step.
+                        let length = BranchNode::length(branch);
                         let (promoted, right_branch) =
                             BranchNode::split_and_insert(branch, length, separator, right_node);
                         self.right_spine[level] = Some(right_branch);
@@ -985,8 +763,8 @@ impl<K, V> BulkBuilder<K, V> {
                 let parent = self.right_spine[1].expect("height >= 1 has level-1 right spine");
                 let parent_length = BranchNode::length(parent);
                 // Clone the new separator FIRST for panic safety, then rebalance evenly.
-                let new_separator = leaf_rebalance_separator_key(previous_leaf, last_leaf).clone();
-                rebalance_leaf_pair(previous_leaf, last_leaf);
+                let new_separator = LeafNode::rebalance_separator_key(previous_leaf, last_leaf).clone();
+                LeafNode::rebalance_pair(previous_leaf, last_leaf);
                 BranchNode::replace_key(parent, parent_length - 1, new_separator);
             }
         }

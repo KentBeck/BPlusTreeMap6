@@ -7,7 +7,8 @@ use core::ptr::{self, NonNull};
 use core::slice;
 
 use super::{
-    BlockDeallocateGuard, LeafHeader, LeafLayout, LeafPointer, SliceDropGuard, leaf_minimum,
+    BlockDeallocateGuard, LeafHeader, LeafLayout, LeafPointer, SliceDropGuard, leaf_capacity,
+    leaf_minimum,
 };
 
 /// Namespace of low-level operations on `LeafPointer<K, V>` blocks.
@@ -101,6 +102,44 @@ impl LeafNode {
     pub(crate) unsafe fn previous<K, V>(leaf: LeafPointer<K, V>) -> Option<LeafPointer<K, V>> {
         // SAFETY: Caller guarantees `leaf` is valid.
         unsafe { (*leaf.header_pointer()).previous }
+    }
+
+    /// Links `left` and `right` as adjacent siblings in the doubly-linked leaf chain.
+    ///
+    /// # Safety
+    /// `left` and `right` must be distinct, exclusively accessible leaves.
+    #[inline]
+    pub(crate) unsafe fn link<K, V>(left: LeafPointer<K, V>, right: LeafPointer<K, V>) {
+        debug_assert_ne!(left, right);
+        // SAFETY: Caller guarantees exclusive access to both distinct leaves.
+        unsafe {
+            (*left.header_pointer()).next = Some(right);
+            (*right.header_pointer()).previous = Some(left);
+        }
+    }
+
+    /// Clears `leaf`'s `previous` sibling link.
+    ///
+    /// # Safety
+    /// `leaf` must be exclusively accessible.
+    #[inline]
+    pub(crate) unsafe fn detach_previous<K, V>(leaf: LeafPointer<K, V>) {
+        // SAFETY: Caller guarantees exclusive access to `leaf`.
+        unsafe {
+            (*leaf.header_pointer()).previous = None;
+        }
+    }
+
+    /// Clears `leaf`'s `next` sibling link.
+    ///
+    /// # Safety
+    /// `leaf` must be exclusively accessible.
+    #[inline]
+    pub(crate) unsafe fn detach_next<K, V>(leaf: LeafPointer<K, V>) {
+        // SAFETY: Caller guarantees exclusive access to `leaf`.
+        unsafe {
+            (*leaf.header_pointer()).next = None;
+        }
     }
 
     #[inline]
@@ -206,13 +245,32 @@ impl LeafNode {
         unsafe { core::mem::replace(Self::mutable_value_at(leaf, index), value) }
     }
 
+    /// Moves `(K, V)` out of slot `index` without shifting remaining entries or updating `length`.
+    ///
+    /// Used by `OwnedLeafCursor` when draining a leaf slot by slot.
+    ///
+    /// # Safety
+    /// `leaf` must be uniquely owned, `index < length`, and slot `index` must not be read or
+    /// dropped again.
+    #[inline]
+    pub(crate) unsafe fn read_entry_at<K, V>(leaf: LeafPointer<K, V>, index: usize) -> (K, V) {
+        // SAFETY: Caller guarantees unique ownership and that slot `index` is initialized.
+        unsafe {
+            debug_assert!(index < Self::length(leaf));
+            (
+                leaf.keys_pointer().add(index).read(),
+                leaf.values_pointer().add(index).read(),
+            )
+        }
+    }
+
     /// Copies `count` `(key, value)` slots from `source[source_index..]` into distinct
     /// `destination[destination_index..]`.
     ///
     /// # Safety
     /// `source` and `destination` must be distinct, exclusively accessible leaves with valid slot ranges.
     #[inline]
-    pub(crate) unsafe fn copy_entries_nonoverlapping<K, V>(
+    unsafe fn copy_entries_nonoverlapping<K, V>(
         source: LeafPointer<K, V>,
         source_index: usize,
         destination: LeafPointer<K, V>,
@@ -242,7 +300,7 @@ impl LeafNode {
     /// # Safety
     /// `leaf` must be exclusively accessible with valid in-bounds slot ranges.
     #[inline]
-    pub(crate) unsafe fn shift_entries<K, V>(
+    unsafe fn shift_entries<K, V>(
         leaf: LeafPointer<K, V>,
         source_index: usize,
         destination_index: usize,
@@ -262,6 +320,22 @@ impl LeafNode {
                     count,
                 );
             }
+        }
+    }
+
+    /// Appends `(key, value)` to the end of a non-full `leaf` without shifting.
+    ///
+    /// # Safety
+    /// `leaf` must be exclusively accessible with `length < LeafLayout::CAPACITY`.
+    #[inline]
+    pub(crate) unsafe fn push_back<K, V>(leaf: LeafPointer<K, V>, key: K, value: V) {
+        // SAFETY: Caller guarantees exclusive access and room in `leaf`.
+        unsafe {
+            let length = Self::length(leaf);
+            debug_assert!(length < LeafLayout::<K, V>::CAPACITY);
+            leaf.keys_pointer().add(length).write(key);
+            leaf.values_pointer().add(length).write(value);
+            (*leaf.header_pointer()).length = (length + 1) as u16;
         }
     }
 
@@ -445,6 +519,86 @@ impl LeafNode {
             let left_length = Self::length(left);
             Self::insert_at(left, left_length, key, value);
             new_separator
+        }
+    }
+
+    /// Splits `leaf` at `split_index`, moving entries `split_index..length` into a newly
+    /// allocated right leaf (with detached `previous`/`next` links) and returning it.
+    ///
+    /// # Safety
+    /// `leaf` must be exclusively accessible with `0 < split_index < length`.
+    pub(crate) unsafe fn split_at<K, V>(
+        leaf: LeafPointer<K, V>,
+        split_index: usize,
+    ) -> LeafPointer<K, V> {
+        // SAFETY: Caller guarantees exclusive access and valid `split_index`.
+        unsafe {
+            let length = Self::length(leaf);
+            debug_assert!(split_index > 0 && split_index < length);
+            let right_leaf = Self::allocate::<K, V>();
+            let right_length = length - split_index;
+            Self::copy_entries_nonoverlapping(leaf, split_index, right_leaf, 0, right_length);
+            (*leaf.header_pointer()).length = split_index as u16;
+            (*right_leaf.header_pointer()).length = right_length as u16;
+            right_leaf
+        }
+    }
+
+    /// Returns a reference to the key that will become `right[0]` after [`Self::rebalance_pair`].
+    ///
+    /// Allows cloning the post-rebalance separator *before* mutating either leaf (panic safety).
+    ///
+    /// # Safety
+    /// `left` and `right` must be valid leaves with `left.length + right.length > leaf_capacity`.
+    #[inline]
+    pub(crate) unsafe fn rebalance_separator_key<'a, K, V>(
+        left: LeafPointer<K, V>,
+        right: LeafPointer<K, V>,
+    ) -> &'a K {
+        // SAFETY: Caller guarantees valid leaves with `left_length + right_length > leaf_capacity >= 4`.
+        unsafe {
+            let left_length = Self::length(left);
+            let right_length = Self::length(right);
+            let target_left = (left_length + right_length) / 2;
+            if left_length < target_left {
+                Self::key_at(right, target_left - left_length)
+            } else if left_length > target_left {
+                Self::key_at(left, target_left)
+            } else {
+                Self::key_at(right, 0)
+            }
+        }
+    }
+
+    /// Evenly rebalances two adjacent leaves whose combined length exceeds `leaf_capacity`,
+    /// ensuring both leaves end with `>= leaf_minimum` and `<= leaf_capacity` entries.
+    ///
+    /// # Safety
+    /// `left` and `right` must be distinct, exclusively accessible leaves with
+    /// `left.length + right.length > leaf_capacity`.
+    pub(crate) unsafe fn rebalance_pair<K, V>(left: LeafPointer<K, V>, right: LeafPointer<K, V>) {
+        debug_assert_ne!(left, right);
+        // SAFETY: Caller guarantees exclusive access to both distinct leaves.
+        unsafe {
+            let left_length = Self::length(left);
+            let right_length = Self::length(right);
+            let total = left_length + right_length;
+            debug_assert!(total > leaf_capacity::<K, V>());
+            let target_left = total / 2;
+            let target_right = total - target_left;
+
+            if left_length < target_left {
+                let move_count = target_left - left_length;
+                Self::copy_entries_nonoverlapping(right, 0, left, left_length, move_count);
+                Self::shift_entries(right, move_count, 0, target_right);
+            } else if left_length > target_left {
+                let move_count = left_length - target_left;
+                Self::shift_entries(right, 0, move_count, right_length);
+                Self::copy_entries_nonoverlapping(left, target_left, right, 0, move_count);
+            }
+
+            (*left.header_pointer()).length = target_left as u16;
+            (*right.header_pointer()).length = target_right as u16;
         }
     }
 }

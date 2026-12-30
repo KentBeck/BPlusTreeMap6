@@ -435,12 +435,7 @@ impl<K, V> OwnedLeafCursor<K, V> {
         // SAFETY: All remaining leaves are uniquely owned by `self`.
         let (front_leaf, index) = unsafe { self.raw.next_front()? };
         // SAFETY: `index` is initialized and uniquely owned by `self`; `next_front` does not free `front_leaf`.
-        let entry = unsafe {
-            (
-                front_leaf.keys_pointer().add(index).read(),
-                front_leaf.values_pointer().add(index).read(),
-            )
-        };
+        let entry = unsafe { LeafNode::read_entry_at(front_leaf, index) };
         self.length -= 1;
         if self.raw.front_leaf != Some(front_leaf) {
             // SAFETY: `RawCursor::next_front` moved past `front_leaf`, so all entries have been moved out.
@@ -456,12 +451,7 @@ impl<K, V> OwnedLeafCursor<K, V> {
         // SAFETY: All remaining leaves are uniquely owned by `self`.
         let (back_leaf, index) = unsafe { self.raw.next_back()? };
         // SAFETY: `index` is initialized and uniquely owned by `self`; `next_back` does not free `back_leaf`.
-        let entry = unsafe {
-            (
-                back_leaf.keys_pointer().add(index).read(),
-                back_leaf.values_pointer().add(index).read(),
-            )
-        };
+        let entry = unsafe { LeafNode::read_entry_at(back_leaf, index) };
         self.length -= 1;
         if self.raw.back_leaf != Some(back_leaf) {
             // SAFETY: `RawCursor::next_back` moved past `back_leaf`, so all entries have been moved out.

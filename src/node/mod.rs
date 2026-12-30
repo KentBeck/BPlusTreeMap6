@@ -139,8 +139,7 @@ impl<K, V> TreeStorage<K, V> {
             // SAFETY: The first `self.height` nodes along any root-to-leaf path are valid `BranchNode`s.
             raw = unsafe {
                 let child_index = BranchNode::child_index_for(branch, target);
-                debug_assert!(child_index <= BranchNode::length(branch));
-                *branch.children_pointer().add(child_index)
+                BranchNode::erased_child_at(branch, child_index)
             };
         }
         let leaf = LeafReference::from_raw(LeafPointer::from_erased(raw));

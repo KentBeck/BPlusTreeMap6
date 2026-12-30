@@ -7,9 +7,17 @@ use core::ptr::{self, NonNull};
 use core::slice;
 
 use super::{
-    BlockDeallocateGuard, BranchHeader, BranchLayout, BranchPointer, LeafPointer, NodePointer,
-    branch_minimum,
+    BlockDeallocateGuard, BranchHeader, BranchLayout, BranchPointer, ErasedPointer, LeafPointer,
+    NodePointer, branch_capacity, branch_minimum,
 };
+
+/// Result of dissolving a `BranchNode` around a split child during `split_off`.
+pub(crate) struct DissolvedBranch<K, V> {
+    pub(crate) left_subtree: Option<(NodePointer<K, V>, usize)>,
+    pub(crate) left_separator: Option<K>,
+    pub(crate) right_separator: Option<K>,
+    pub(crate) right_subtree: Option<(NodePointer<K, V>, usize)>,
+}
 
 /// Namespace of low-level operations on `BranchPointer<K, V>` blocks.
 pub(crate) struct BranchNode;
@@ -145,6 +153,62 @@ impl BranchNode {
             } else {
                 NodePointer::Branch(BranchPointer::from_erased(raw))
             }
+        }
+    }
+
+    /// Reads the raw child pointer at `index` without loading `BranchHeader::height`.
+    ///
+    /// # Safety
+    /// `branch` must be valid and `index <= length`.
+    #[inline]
+    pub(crate) unsafe fn erased_child_at<K, V>(
+        branch: BranchPointer<K, V>,
+        index: usize,
+    ) -> ErasedPointer {
+        // SAFETY: Caller guarantees `branch` is valid and `index <= length`.
+        unsafe {
+            debug_assert!(index <= Self::length(branch));
+            *branch.children_pointer().add(index)
+        }
+    }
+
+    /// Overwrites the child pointer at `index` without modifying any separator key.
+    ///
+    /// # Safety
+    /// `branch` and `child` must be exclusively accessible with `index <= length`.
+    #[inline]
+    pub(crate) unsafe fn set_child<K, V>(
+        branch: BranchPointer<K, V>,
+        index: usize,
+        child: NodePointer<K, V>,
+    ) {
+        // SAFETY: Caller guarantees exclusive access and `index <= length`.
+        unsafe {
+            debug_assert!(index <= Self::length(branch));
+            branch.children_pointer().add(index).write(child.to_erased());
+        }
+    }
+
+    /// Appends `(separator, right_child)` to the end of a non-full `branch` without shifting.
+    ///
+    /// # Safety
+    /// `branch` must be non-full and exclusively accessible along with `right_child`.
+    #[inline]
+    pub(crate) unsafe fn push_back<K, V>(
+        branch: BranchPointer<K, V>,
+        separator: K,
+        right_child: NodePointer<K, V>,
+    ) {
+        // SAFETY: Caller guarantees exclusive access and room in `branch`.
+        unsafe {
+            let length = Self::length(branch);
+            debug_assert!(length < BranchLayout::<K, V>::CAPACITY);
+            branch.keys_pointer().add(length).write(separator);
+            branch
+                .children_pointer()
+                .add(length + 1)
+                .write(right_child.to_erased());
+            (*branch.header_pointer()).length = (length + 1) as u16;
         }
     }
 
@@ -413,6 +477,179 @@ impl BranchNode {
             let new_length = left_length + 1 + right_length;
             (*left.header_pointer()).length = new_length as u16;
             (*right.header_pointer()).length = 0;
+        }
+    }
+
+    /// Evenly rebalances two same-height `BranchNode`s through `separator` when
+    /// `left_length + 1 + right_length > branch_capacity`.
+    /// Returns the new separator key between `left` and `right`. Zero clones, infallible.
+    ///
+    /// # Safety
+    /// `left` and `right` must be distinct, exclusively accessible branches of the same height
+    /// with `left_length + 1 + right_length > branch_capacity`.
+    pub(crate) unsafe fn rebalance_pair<K, V>(
+        left: BranchPointer<K, V>,
+        separator: K,
+        right: BranchPointer<K, V>,
+    ) -> K {
+        debug_assert_ne!(left, right);
+        // SAFETY: Distinct, exclusively accessible branches.
+        unsafe {
+            let left_length = Self::length(left);
+            let right_length = Self::length(right);
+            let total_keys = left_length + 1 + right_length;
+            debug_assert!(total_keys > branch_capacity::<K>());
+
+            let target_left = (total_keys - 1) / 2;
+            let target_right = total_keys - 1 - target_left;
+
+            let left_keys = left.keys_pointer();
+            let left_children = left.children_pointer();
+            let right_keys = right.keys_pointer();
+            let right_children = right.children_pointer();
+
+            let new_separator: K;
+
+            if left_length < target_left {
+                // Pull `move_count` keys from `right` through `separator` into `left`.
+                let move_count = target_left - left_length;
+                left_keys.add(left_length).write(separator);
+                if move_count > 1 {
+                    ptr::copy_nonoverlapping(
+                        right_keys,
+                        left_keys.add(left_length + 1),
+                        move_count - 1,
+                    );
+                }
+                ptr::copy_nonoverlapping(
+                    right_children,
+                    left_children.add(left_length + 1),
+                    move_count,
+                );
+
+                new_separator = right_keys.add(move_count - 1).read();
+
+                if target_right > 0 {
+                    ptr::copy(right_keys.add(move_count), right_keys, target_right);
+                }
+                ptr::copy(
+                    right_children.add(move_count),
+                    right_children,
+                    target_right + 1,
+                );
+
+                (*left.header_pointer()).length = target_left as u16;
+                (*right.header_pointer()).length = target_right as u16;
+            } else if left_length > target_left {
+                // Push `move_count` keys from `left` through `separator` into `right`.
+                let move_count = left_length - target_left;
+                if right_length > 0 {
+                    ptr::copy(right_keys, right_keys.add(move_count), right_length);
+                }
+                ptr::copy(
+                    right_children,
+                    right_children.add(move_count),
+                    right_length + 1,
+                );
+
+                right_keys.add(move_count - 1).write(separator);
+                if move_count > 1 {
+                    ptr::copy_nonoverlapping(
+                        left_keys.add(target_left + 1),
+                        right_keys,
+                        move_count - 1,
+                    );
+                }
+                ptr::copy_nonoverlapping(
+                    left_children.add(target_left + 1),
+                    right_children,
+                    move_count,
+                );
+
+                new_separator = left_keys.add(target_left).read();
+
+                (*left.header_pointer()).length = target_left as u16;
+                (*right.header_pointer()).length = target_right as u16;
+            } else {
+                new_separator = separator;
+            }
+
+            new_separator
+        }
+    }
+
+    /// Moves `keys[start_child..end_child]` and `children[start_child..=end_child]` out of
+    /// `source` into either an unwrapped single child (at `height - 1`) or a newly allocated
+    /// `BranchNode` (at `height`).
+    ///
+    /// # Safety
+    /// Caller must transfer ownership of the moved keys and children and never drop them via `source`.
+    unsafe fn extract_subtree<K, V>(
+        source: BranchPointer<K, V>,
+        height: usize,
+        start_child: usize,
+        end_child: usize,
+    ) -> (NodePointer<K, V>, usize) {
+        debug_assert!(start_child <= end_child);
+        if start_child == end_child {
+            // SAFETY: `start_child <= source.length`.
+            return (unsafe { Self::child_at(source, start_child) }, height - 1);
+        }
+
+        let key_count = end_child - start_child;
+        let destination = Self::allocate::<K, V>(height as u16);
+        // SAFETY: Moving `key_count` keys and `key_count + 1` children from `source` to `destination`.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                source.keys_pointer().add(start_child),
+                destination.keys_pointer(),
+                key_count,
+            );
+            ptr::copy_nonoverlapping(
+                source.children_pointer().add(start_child),
+                destination.children_pointer(),
+                key_count + 1,
+            );
+            (*destination.header_pointer()).length = key_count as u16;
+        }
+        (NodePointer::Branch(destination), height)
+    }
+
+    /// Consumes `branch` after its `child_index` subtree has already been detached, splitting the
+    /// remaining sibling children and adjacent separator keys into left and right pieces and
+    /// deallocating `branch`.
+    ///
+    /// # Safety
+    /// `branch` must be uniquely owned, `child_index <= branch.length`, and `children[child_index]`
+    /// must already be owned elsewhere (so it is not touched here).
+    pub(crate) unsafe fn dissolve_around_child<K, V>(
+        branch: BranchPointer<K, V>,
+        height: usize,
+        child_index: usize,
+    ) -> DissolvedBranch<K, V> {
+        // SAFETY: Caller guarantees unique ownership and that `children[child_index]` was detached.
+        unsafe {
+            let branch_length = Self::length(branch);
+            debug_assert!(child_index <= branch_length);
+
+            let left_subtree = (child_index > 0)
+                .then(|| Self::extract_subtree(branch, height, 0, child_index - 1));
+            let right_subtree = (child_index < branch_length)
+                .then(|| Self::extract_subtree(branch, height, child_index + 1, branch_length));
+            let left_separator =
+                (child_index > 0).then(|| branch.keys_pointer().add(child_index - 1).read());
+            let right_separator =
+                (child_index < branch_length).then(|| branch.keys_pointer().add(child_index).read());
+
+            (*branch.header_pointer()).length = 0;
+            Self::deallocate(branch);
+
+            DissolvedBranch {
+                left_subtree,
+                left_separator,
+                right_separator,
+                right_subtree,
+            }
         }
     }
 }

@@ -171,7 +171,7 @@ macro_rules! define_node_pointer {
             }
 
             #[inline]
-            pub(super) fn base(self) -> *mut u8 {
+            fn base(self) -> *mut u8 {
                 self.0.as_ptr()
             }
         }
@@ -190,18 +190,18 @@ impl<K, V> LeafPointer<K, V> {
     }
 
     #[inline]
-    pub(crate) fn header_pointer(self) -> *mut LeafHeader<K, V> {
+    fn header_pointer(self) -> *mut LeafHeader<K, V> {
         self.base().cast::<LeafHeader<K, V>>()
     }
 
     #[inline]
-    pub(crate) fn keys_pointer(self) -> *mut K {
+    fn keys_pointer(self) -> *mut K {
         // SAFETY: `KEYS_OFFSET` is within the `LeafLayout::LAYOUT` allocation and aligned for `K`.
         unsafe { self.base().add(LeafLayout::<K, V>::KEYS_OFFSET).cast::<K>() }
     }
 
     #[inline]
-    pub(crate) fn values_pointer(self) -> *mut V {
+    fn values_pointer(self) -> *mut V {
         // SAFETY: `VALUES_OFFSET` is within the `LeafLayout::LAYOUT` allocation and aligned for `V`.
         unsafe {
             self.base()
@@ -218,12 +218,12 @@ define_node_pointer!(
 
 impl<K, V> BranchPointer<K, V> {
     #[inline]
-    pub(crate) fn header_pointer(self) -> *mut BranchHeader {
+    fn header_pointer(self) -> *mut BranchHeader {
         self.base().cast::<BranchHeader>()
     }
 
     #[inline]
-    pub(crate) fn keys_pointer(self) -> *mut K {
+    fn keys_pointer(self) -> *mut K {
         // SAFETY: `KEYS_OFFSET` is within the `BranchLayout::LAYOUT` allocation and aligned for `K`.
         unsafe {
             self.base()
@@ -233,7 +233,7 @@ impl<K, V> BranchPointer<K, V> {
     }
 
     #[inline]
-    pub(crate) fn children_pointer(self) -> *mut ErasedPointer {
+    fn children_pointer(self) -> *mut ErasedPointer {
         // SAFETY: `CHILDREN_OFFSET` is within the `BranchLayout::LAYOUT` allocation and aligned for `ErasedPointer`.
         unsafe {
             self.base()
@@ -269,26 +269,26 @@ impl<K, V> Eq for NodePointer<K, V> {}
 
 /// Header placed at byte offset 0 of every `LeafNode` allocation.
 #[repr(C)]
-pub(crate) struct LeafHeader<K, V> {
-    pub(crate) length: u16,
-    pub(crate) previous: Option<LeafPointer<K, V>>,
-    pub(crate) next: Option<LeafPointer<K, V>>,
+struct LeafHeader<K, V> {
+    length: u16,
+    previous: Option<LeafPointer<K, V>>,
+    next: Option<LeafPointer<K, V>>,
 }
 
 /// Header placed at byte offset 0 of every `BranchNode` allocation.
 #[repr(C)]
-pub(crate) struct BranchHeader {
-    pub(crate) length: u16,
-    pub(crate) height: u16,
+struct BranchHeader {
+    length: u16,
+    height: u16,
 }
 
 /// Compile-time layout constants for a `LeafNode` block of `(K, V)`.
-pub(super) struct LeafLayout<K, V>(PhantomData<(K, V)>);
+struct LeafLayout<K, V>(PhantomData<(K, V)>);
 
 impl<K, V> LeafLayout<K, V> {
-    pub(super) const CAPACITY: usize = leaf_capacity::<K, V>();
-    pub(super) const KEYS_OFFSET: usize = align_up(size_of::<LeafHeader<K, V>>(), align_of::<K>());
-    pub(super) const VALUES_OFFSET: usize = align_up(
+    const CAPACITY: usize = leaf_capacity::<K, V>();
+    const KEYS_OFFSET: usize = align_up(size_of::<LeafHeader<K, V>>(), align_of::<K>());
+    const VALUES_OFFSET: usize = align_up(
         Self::KEYS_OFFSET + Self::CAPACITY * size_of::<K>(),
         align_of::<V>(),
     );
@@ -300,19 +300,19 @@ impl<K, V> LeafLayout<K, V> {
         Self::VALUES_OFFSET + Self::CAPACITY * size_of::<V>(),
         Self::ALIGNMENT,
     );
-    pub(super) const LAYOUT: Layout = match Layout::from_size_align(Self::SIZE, Self::ALIGNMENT) {
+    const LAYOUT: Layout = match Layout::from_size_align(Self::SIZE, Self::ALIGNMENT) {
         Ok(layout) => layout,
         Err(_) => panic!("LeafNode layout overflow"),
     };
 }
 
 /// Compile-time layout constants for a `BranchNode` block of `(K, V)`.
-pub(super) struct BranchLayout<K, V>(PhantomData<(K, V)>);
+struct BranchLayout<K, V>(PhantomData<(K, V)>);
 
 impl<K, V> BranchLayout<K, V> {
-    pub(super) const CAPACITY: usize = branch_capacity::<K>();
-    pub(super) const KEYS_OFFSET: usize = align_up(size_of::<BranchHeader>(), align_of::<K>());
-    pub(super) const CHILDREN_OFFSET: usize = align_up(
+    const CAPACITY: usize = branch_capacity::<K>();
+    const KEYS_OFFSET: usize = align_up(size_of::<BranchHeader>(), align_of::<K>());
+    const CHILDREN_OFFSET: usize = align_up(
         Self::KEYS_OFFSET + Self::CAPACITY * size_of::<K>(),
         align_of::<ErasedPointer>(),
     );
@@ -324,14 +324,14 @@ impl<K, V> BranchLayout<K, V> {
         Self::CHILDREN_OFFSET + (Self::CAPACITY + 1) * size_of::<ErasedPointer>(),
         Self::ALIGNMENT,
     );
-    pub(super) const LAYOUT: Layout = match Layout::from_size_align(Self::SIZE, Self::ALIGNMENT) {
+    const LAYOUT: Layout = match Layout::from_size_align(Self::SIZE, Self::ALIGNMENT) {
         Ok(layout) => layout,
         Err(_) => panic!("BranchNode layout overflow"),
     };
 }
 
 /// Helper guard ensuring values are dropped even if dropping keys panics.
-pub(super) struct SliceDropGuard<T>(pub(super) *mut [T]);
+struct SliceDropGuard<T>(*mut [T]);
 
 impl<T> Drop for SliceDropGuard<T> {
     fn drop(&mut self) {
@@ -343,7 +343,7 @@ impl<T> Drop for SliceDropGuard<T> {
 }
 
 /// Helper guard ensuring a node heap block is deallocated even if dropping its elements panics.
-pub(super) struct BlockDeallocateGuard(pub(super) *mut u8, pub(super) Layout);
+struct BlockDeallocateGuard(*mut u8, Layout);
 
 impl Drop for BlockDeallocateGuard {
     fn drop(&mut self) {
