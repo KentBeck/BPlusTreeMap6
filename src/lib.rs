@@ -25,8 +25,6 @@ mod map;
 mod ops;
 #[forbid(unsafe_code)]
 mod range;
-#[forbid(unsafe_code)]
-mod search;
 
 pub use map::BPlusTreeMap;
 #[cfg(feature = "delete_profile")]

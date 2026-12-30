@@ -1,6 +1,7 @@
 //! Safe, zero-cost lifetime-bound node handles (`LeafReference`, `BranchReference`,
 //! `NodeReference`, `MutableLeaf`) encapsulating all raw pointer dereferences.
 
+use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::marker::PhantomData;
 
@@ -59,6 +60,17 @@ impl<'a, K, V> LeafReference<'a, K, V> {
     pub(crate) fn keys(self) -> &'a [K] {
         // SAFETY: `self.leaf` is valid for `'a`.
         unsafe { LeafNode::keys(self.leaf) }
+    }
+
+    /// Searches this leaf's sorted keys for `target` using `Ord::cmp`.
+    #[inline]
+    pub(crate) fn search<Q>(self, target: &Q) -> Result<usize, usize>
+    where
+        K: Borrow<Q> + Ord,
+        Q: Ord + ?Sized,
+    {
+        // SAFETY: `self.leaf` is valid for `'a`.
+        unsafe { LeafNode::search(self.leaf, target) }
     }
 
     #[inline]

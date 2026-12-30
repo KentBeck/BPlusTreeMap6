@@ -4,7 +4,6 @@ use core::fmt;
 
 use crate::map::BPlusTreeMap;
 use crate::node::{MutableLeaf, RemoveMode, TreeStorage};
-use crate::search::search_leaf_in;
 
 /// A view into a single entry in a map, which may either be vacant or occupied.
 pub enum Entry<'a, K: 'a, V: 'a> {
@@ -271,7 +270,7 @@ impl<K, V> BPlusTreeMap<K, V> {
         }
         let (leaf, position) = self
             .storage
-            .mutable_leaf_with(|storage| search_leaf_in(storage, &key))
+            .mutable_leaf_with(|storage| storage.search_leaf(&key))
             .expect("non-empty tree must have a leaf");
         match position {
             Ok(index) => Entry::Occupied(OccupiedEntry {

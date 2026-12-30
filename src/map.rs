@@ -7,7 +7,6 @@ use core::hash::{Hash, Hasher};
 use core::ops::Index;
 
 use crate::node::{BulkBuilder, TreeStorage};
-use crate::search::search_leaf_in;
 
 /// Counts structural rebalancing work performed by removals on a [`BPlusTreeMap`].
 ///
@@ -75,7 +74,7 @@ impl<K, V> BPlusTreeMap<K, V> {
         K: Borrow<Q> + Ord,
         Q: Ord + ?Sized,
     {
-        let (leaf, position) = search_leaf_in(&self.storage, key)?;
+        let (leaf, position) = self.storage.search_leaf(key)?;
         let index = position.ok()?;
         Some(leaf.value_at(index))
     }
@@ -87,7 +86,7 @@ impl<K, V> BPlusTreeMap<K, V> {
         K: Borrow<Q> + Ord,
         Q: Ord + ?Sized,
     {
-        let (leaf, position) = search_leaf_in(&self.storage, key)?;
+        let (leaf, position) = self.storage.search_leaf(key)?;
         let index = position.ok()?;
         Some(leaf.entry_at(index))
     }
@@ -111,7 +110,7 @@ impl<K, V> BPlusTreeMap<K, V> {
     {
         let (leaf, position) = self
             .storage
-            .mutable_leaf_with(|storage| search_leaf_in(storage, key))?;
+            .mutable_leaf_with(|storage| storage.search_leaf(key))?;
         let index = position.ok()?;
         Some(leaf.into_mutable_value(index))
     }

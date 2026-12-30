@@ -9,6 +9,8 @@ pub(crate) mod handles;
 mod mutate;
 mod raw;
 
+use core::borrow::Borrow;
+
 pub(crate) use bulk::BulkBuilder;
 
 pub(crate) use cursor::{LeafCursor, MutableLeafCursor, OwnedLeafCursor};
@@ -117,27 +119,32 @@ impl<K, V> TreeStorage<K, V> {
         self.root.map(NodeReference::from_raw)
     }
 
-    /// Descends from `root` through `self.height` `BranchNode`s using `choose_child` to pick
-    /// the child slot at each level, returning a shared handle to the target `LeafNode`.
+    /// Descends from `root` through `self.height` `BranchNode`s to the `LeafNode` that contains
+    /// (or would contain) `target`, and searches its keys.
     ///
     /// Uses the known `self.height` to avoid loading `BranchHeader::height` and dispatching
     /// on `NodePointer` enum tags on every level of descent.
     #[inline]
-    pub(crate) fn descend_to_leaf<F>(&self, mut choose_child: F) -> Option<LeafReference<'_, K, V>>
+    pub(crate) fn search_leaf<Q>(
+        &self,
+        target: &Q,
+    ) -> Option<(LeafReference<'_, K, V>, Result<usize, usize>)>
     where
-        F: FnMut(&[K]) -> usize,
+        K: Borrow<Q> + Ord,
+        Q: Ord + ?Sized,
     {
         let mut raw = self.root?.to_erased();
         for _ in 0..self.height {
             let branch = BranchPointer::<K, V>::from_erased(raw);
             // SAFETY: The first `self.height` nodes along any root-to-leaf path are valid `BranchNode`s.
             raw = unsafe {
-                let child_index = choose_child(BranchNode::keys(branch));
+                let child_index = BranchNode::child_index_for(branch, target);
                 debug_assert!(child_index <= BranchNode::length(branch));
                 *branch.children_pointer().add(child_index)
             };
         }
-        Some(LeafReference::from_raw(LeafPointer::from_erased(raw)))
+        let leaf = LeafReference::from_raw(LeafPointer::from_erased(raw));
+        Some((leaf, leaf.search(target)))
     }
 
     /// Returns a shared handle to the leftmost `LeafNode`, if non-empty.

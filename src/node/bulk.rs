@@ -14,7 +14,6 @@ use super::raw::{
     BranchNode, BranchPointer, LeafNode, LeafPointer, NodePointer, branch_capacity, branch_minimum,
     leaf_capacity, leaf_minimum,
 };
-use crate::search::{search_branch_child, search_leaf_keys};
 
 /// Descends from `node` down leftmost children to find its leftmost `LeafPointer`.
 ///
@@ -701,7 +700,7 @@ where
         NodePointer::Leaf(split_leaf) => {
             // SAFETY: `split_leaf` is valid and readable; no nodes have been mutated yet.
             let split_index = unsafe {
-                match search_leaf_keys(LeafNode::keys(split_leaf), key) {
+                match LeafNode::search(split_leaf, key) {
                     Ok(index) | Err(index) => index,
                 }
             };
@@ -743,7 +742,7 @@ where
         NodePointer::Branch(branch) => {
             // SAFETY: `branch` is valid for shared reads; no mutations happen until the leaf returns.
             let (child_index, child) = unsafe {
-                let index = search_branch_child(BranchNode::keys(branch), key);
+                let index = BranchNode::child_index_for(branch, key);
                 (index, BranchNode::child_at(branch, index))
             };
 

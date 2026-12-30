@@ -1,6 +1,8 @@
 //! Low-level `unsafe` operations on `BranchNode` heap blocks (`[BranchHeader | keys | children]`).
 
 use alloc::alloc::{alloc, handle_alloc_error};
+use core::borrow::Borrow;
+use core::cmp::Ordering;
 use core::ptr::{self, NonNull};
 use core::slice;
 
@@ -95,6 +97,21 @@ impl BranchNode {
             let length = Self::length(branch);
             slice::from_raw_parts(branch.keys_pointer(), length)
         }
+    }
+
+    /// Returns the child index in `branch` whose subtree may contain `target`.
+    ///
+    /// Recall the fence invariant: `children[index]` holds keys `< keys[index]`, while
+    /// `children[index + 1]` holds keys `>= keys[index]`.
+    #[inline]
+    pub(crate) unsafe fn child_index_for<K, Q, V>(branch: BranchPointer<K, V>, target: &Q) -> usize
+    where
+        K: Borrow<Q> + Ord,
+        Q: Ord + ?Sized,
+    {
+        // SAFETY: Caller guarantees `branch` is valid for shared reads.
+        let keys = unsafe { Self::keys(branch) };
+        keys.partition_point(|key| key.borrow().cmp(target) != Ordering::Greater)
     }
 
     #[inline]

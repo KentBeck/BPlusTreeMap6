@@ -11,7 +11,6 @@ use super::raw::{
     BranchNode, BranchPointer, ErasedPointer, LeafNode, LeafPointer, NodePointer, branch_minimum,
     leaf_capacity, leaf_minimum,
 };
-use crate::search::{search_branch_child, search_leaf_keys};
 
 /// Internal result of recursive `insert_node`.
 enum InsertResult<K, V> {
@@ -157,7 +156,7 @@ unsafe fn insert_node<K: Ord + Clone, V>(
         let leaf = LeafPointer::<K, V>::from_erased(raw);
         // SAFETY: `leaf` is a valid `LeafNode` uniquely accessible via `storage`.
         unsafe {
-            match search_leaf_keys(LeafNode::keys(leaf), &key) {
+            match LeafNode::search(leaf, &key) {
                 Ok(index) => InsertResult::Replaced(LeafNode::replace_value(leaf, index, value)),
                 Err(index) => {
                     if !LeafNode::is_full(leaf) {
@@ -174,7 +173,7 @@ unsafe fn insert_node<K: Ord + Clone, V>(
         let branch = BranchPointer::<K, V>::from_erased(raw);
         // SAFETY: `branch` is a valid `BranchNode` at `height >= 1`.
         let (child_index, child_raw) = unsafe {
-            let index = search_branch_child(BranchNode::keys(branch), &key);
+            let index = BranchNode::child_index_for(branch, &key);
             let child = *branch.children_pointer().add(index);
             (index, child)
         };

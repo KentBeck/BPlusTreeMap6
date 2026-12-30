@@ -8,7 +8,6 @@ use core::ops::{Bound, RangeBounds};
 
 use crate::map::BPlusTreeMap;
 use crate::node::{LeafCursor, LeafReference, MutableLeafCursor, RangeEndpoints, TreeStorage};
-use crate::search::search_leaf_in;
 
 /// Validates range bounds with the exact panic semantics of [`std::collections::BTreeMap::range`].
 pub(crate) fn validate_range_bounds<T, R>(range: &R)
@@ -78,7 +77,7 @@ where
         Bound::Included(key) => (key, false),
         Bound::Excluded(key) => (key, true),
     };
-    let (leaf, position) = search_leaf_in(storage, key)?;
+    let (leaf, position) = storage.search_leaf(key)?;
     let index = match position {
         Ok(found) => found + usize::from(exclusive),
         Err(insert_at) => insert_at,
@@ -106,7 +105,7 @@ where
         Bound::Included(key) => (key, true),
         Bound::Excluded(key) => (key, false),
     };
-    let (leaf, position) = search_leaf_in(storage, key)?;
+    let (leaf, position) = storage.search_leaf(key)?;
     let end_index = match position {
         Ok(found) => found + usize::from(inclusive),
         Err(insert_at) => insert_at,

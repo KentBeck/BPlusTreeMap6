@@ -1,6 +1,8 @@
 //! Low-level `unsafe` operations on `LeafNode` heap blocks (`[LeafHeader | keys | values]`).
 
 use alloc::alloc::{alloc, handle_alloc_error};
+use core::borrow::Borrow;
+use core::cmp::Ordering;
 use core::ptr::{self, NonNull};
 use core::slice;
 
@@ -107,6 +109,23 @@ impl LeafNode {
         unsafe {
             let length = Self::length(leaf);
             slice::from_raw_parts(leaf.keys_pointer(), length)
+        }
+    }
+
+    /// Searches `leaf`'s sorted keys for `target` using `Ord::cmp`.
+    #[inline]
+    pub(crate) unsafe fn search<K, Q, V>(leaf: LeafPointer<K, V>, target: &Q) -> Result<usize, usize>
+    where
+        K: Borrow<Q> + Ord,
+        Q: Ord + ?Sized,
+    {
+        // SAFETY: Caller guarantees `leaf` is valid for shared reads.
+        let keys = unsafe { Self::keys(leaf) };
+        let index = keys.partition_point(|key| key.borrow().cmp(target) == Ordering::Less);
+        if index < keys.len() && keys[index].borrow().cmp(target) == Ordering::Equal {
+            Ok(index)
+        } else {
+            Err(index)
         }
     }
 
